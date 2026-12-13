@@ -98,7 +98,12 @@
       selectedQuestionIds: [],
       picker: { search: "", grade: "全部", type: "全部", difficulty: "全部" },
       learningSummary: [],
-      reviewCases: []
+      reviewCases: [],
+      reviewCasesLoaded: false,
+      reviewScope: "",
+      reviewsConfirmedAt: "",
+      summaryLoaded: false,
+      assignmentsLoaded: false
     },
     capture: null,
     openedAt: Date.now(),
@@ -3046,6 +3051,68 @@
     return ({ student: "学生", teacher: "教师", parent: "家长", administrator: "管理员" })[role] || role || "未登录";
   }
 
+  // Bind drafts to the current owner, class and exact submission revision.
+  // Keep an in-memory copy even when the device is temporarily out of storage.
+  const teacherDrafts = new Map();
+  function teacherScope(classId) {
+    const session = window.PhysicsStudioClassroom.status();
+    return JSON.stringify([session.serverUrl, session.user?.id, classId]);
+  }
+
+  function teacherDraftKey(reviewId = "") {
+    const review = ui.classroom.reviewCases.find(item => item.id === reviewId);
+    const suffix = reviewId ? [reviewId, review?.submissionVersion, review?.revision] : ["assignment"];
+    return "physics-teacher-draft-v1:" + teacherScope(ui.classroom.selectedClassId) + JSON.stringify(suffix);
+  }
+
+  function teacherDraft(key) {
+    if (teacherDrafts.has(key)) return teacherDrafts.get(key);
+    try { return window.PhysicsStudioStorageRepository.getJson(key, null); }
+    catch { return null; }
+  }
+
+  function saveTeacherDraft(form) {
+    if (!form?.matches("#classroomAssignmentForm,[data-classroom-review-form]")) return;
+    const key = teacherDraftKey(form.dataset.classroomReviewForm);
+    const draft = { values: Object.fromEntries(new FormData(form)) };
+    if (form.id === "classroomAssignmentForm") {
+      draft.questionIds = [...ui.classroom.selectedQuestionIds];
+      draft.values.publish = form.elements.namedItem("publish").checked;
+    }
+    teacherDrafts.set(key, draft);
+    try { window.PhysicsStudioStorageRepository.setJson(key, draft); }
+    catch {
+      const notice = form.querySelector("[data-draft-warning]") || document.createElement("p");
+      notice.dataset.draftWarning = "true";
+      notice.setAttribute("role", "alert");
+      notice.textContent = "本机存储不足，草稿仅保留在当前窗口。";
+      form.append(notice);
+    }
+  }
+
+  function clearTeacherDraft(key) {
+    teacherDrafts.delete(key);
+    window.PhysicsStudioStorageRepository.removeItem(key);
+  }
+
+  function restoreTeacherForms(content) {
+    for (const form of content.querySelectorAll("#classroomAssignmentForm,[data-classroom-review-form]")) {
+      const draft = teacherDraft(teacherDraftKey(form.dataset.classroomReviewForm));
+      if (!draft?.values) continue;
+      for (const field of form.elements) {
+        if (!field.name || !Object.hasOwn(draft.values, field.name)) continue;
+        const value = draft.values[field.name];
+        if (field.type === "checkbox") field.checked = value === true;
+        else if (field.name === "scope" && ![...field.options].some(option => option.value === value)) {
+          const missing = new Option("原下发对象不可用，请重新选择", "", true, true);
+          missing.disabled = true;
+          field.add(missing, 0);
+          field.value = "";
+        } else field.value = value;
+      }
+    }
+  }
+
   function renderClassroom() {
     const content = classroomDialog?.querySelector("#classroomContent");
     if (!content) return;
@@ -3056,6 +3123,9 @@
         <p class="classroom-boundary error">班级客户端模块未随应用加载。离线学习仍可使用，但不能显示在线班级。</p>`;
       return;
     }
+    const focused = document.activeElement;
+    const editing = focused?.closest("#classroomAssignmentForm,[data-classroom-review-form]");
+    const caret = editing && focused.name ? [focused.selectionStart, focused.selectionEnd] : null;
     const status = client.status();
     const connectionMode = !status.serviceConfigured ? "本机离线（仅学习）"
       : status.hostedLocally ? "同网局域网服务（本机主机）"
@@ -3075,6 +3145,10 @@
         ? ["teacher", "administrator"].includes(serverRole)
         : false;
     const showAuthenticatedClassroom = Boolean((status.authenticated || status.ownerAuthenticated) && roleMatchesSession);
+    if (showAuthenticatedClassroom && selected && experience.role === "teacher") {
+      const saved = teacherDraft(teacherDraftKey());
+      ui.classroom.selectedQuestionIds = Array.isArray(saved?.questionIds) ? [...saved.questionIds] : [];
+    }
     const receiptUnverified = showAuthenticatedClassroom && serverRole === "student"
       && ui.classroom.selectedClassId && !ui.classroom.busy && !ui.classroom.studentSubmissionsLoaded;
     const message = receiptUnverified && !ui.classroom.error
@@ -3087,6 +3161,16 @@
       ${message ? `<p class="classroom-message ${ui.classroom.error || receiptUnverified ? "error" : ""}" role="status">${escapeHtml(message)}</p>` : ""}
       ${showAuthenticatedClassroom ? renderAuthenticatedClassroom(status, selected, disabled, learningSync) : renderClassroomLogin(status, disabled)}
       <p class="classroom-boundary">${escapeHtml(status.boundary)} 学生只能通过有效邀请码加入并获得 student 权限；教师 owner 能力仅限自己创建的班级。</p>`;
+    if (showAuthenticatedClassroom && experience.role === "teacher") {
+      restoreTeacherForms(content);
+      if (editing && caret && !ui.classroom.busy) {
+        const form = [...content.querySelectorAll("form")].find(node =>
+          node.id === editing.id && node.dataset.classroomReviewForm === editing.dataset.classroomReviewForm);
+        const field = form?.elements.namedItem(focused.name);
+        field?.focus({ preventScroll: true });
+        if (field && caret[0] != null) field.setSelectionRange(...caret);
+      }
+    }
     if (ui.classroom.lastInvite?.code) renderClassroomInviteQr(ui.classroom.lastInvite.joinUrl || ui.classroom.lastInvite.code);
   }
 
@@ -3202,13 +3286,13 @@
     const invite = ui.classroom.lastInvite?.classId === selected.id ? ui.classroom.lastInvite : null;
     const activeStudents = ui.classroom.roster.filter((member) => member.status === "active");
     const published = ui.classroom.assignments.filter((assignment) => assignment.status === "published");
-    const pending = ui.classroom.reviewCases.length;
-    const analytics = ui.classroom.classSubmissionsLoaded ? window.PhysicsStudioClassroom?.buildClassroomAnalytics?.({
+    const pending = ui.classroom.reviewCasesLoaded ? ui.classroom.reviewCases.length : null;
+    const analytics = ui.classroom.classSubmissionsLoaded && ui.classroom.assignmentsLoaded && ui.classroom.reviewCasesLoaded ? window.PhysicsStudioClassroom?.buildClassroomAnalytics?.({
       roster: ui.classroom.roster,
       assignments: ui.classroom.assignments,
       submissions: ui.classroom.classSubmissions
     }) || null : null;
-    const unsubmitted = ui.classroom.classSubmissionsLoaded ? published.reduce((count, assignment) => {
+    const unsubmitted = analytics ? published.reduce((count, assignment) => {
       const recipients = activeStudents.filter((member) => assignment.targetType === "class"
         || assignment.targetType === "student" && assignment.targetId === member.id
         || assignment.targetType === "group" && assignment.targetId === member.groupId);
@@ -3219,7 +3303,7 @@
       <header class="classroom-class-head"><div><span>${escapeHtml(selected.grade)} · ${escapeHtml(selected.subject)}</span><h3>${escapeHtml(selected.name)}</h3><p>${escapeHtml(selected.schoolLabel || "未填写学校")}</p></div><strong>${escapeHtml(selected.status)}</strong></header>
       <div class="classroom-class-meta"><span>班级 ID：${escapeHtml(selected.id)}</span><span>当前学生：${activeStudents.length} 人</span><button class="danger" data-classroom-action="delete-class" type="button"${disabled}>删除班级</button></div>
       <section class="classroom-workbench"><h3>教学工作台</h3><p>以下数据来自当前班级服务；离线时为上次成功同步的快照。</p>
-        <div><a href="#classroom-roster">学生 ${activeStudents.length} 人</a><a href="#classroom-assignment-form">进行中作业 ${published.length} 份</a><a href="#classroom-review-cases">待批改 ${pending} 份</a><a href="#classroom-assignment-status">${unsubmitted == null ? "未提交：待同步" : `未提交 ${unsubmitted} 人次`}</a></div>
+        <div><a href="#classroom-roster">学生 ${activeStudents.length} 人</a><a href="#classroom-assignment-form">进行中作业 ${ui.classroom.assignmentsLoaded ? published.length + " 份" : "待同步"}</a><a href="#classroom-review-cases">待批改 ${pending == null ? "待同步" : pending + " 份"}</a><a href="#classroom-assignment-status">${unsubmitted == null ? "未提交：待同步" : `未提交 ${unsubmitted} 人次`}</a></div>
         <nav aria-label="教学快捷操作"><a href="#classroom-assignment-form">布置作业</a><a href="#classroom-roster">管理班级</a><a href="#classroom-learning-summary">查看学情</a></nav>
       </section>
       <div class="classroom-action-grid">
@@ -3243,7 +3327,7 @@
           <label><span>作业标题</span><input name="title" required maxlength="160" placeholder="例如：受力分析专项复测"></label>
           <label><span>作业说明</span><textarea name="instructions" rows="2" maxlength="30000" placeholder="说明完成顺序、迁移题或复测要求"></textarea></label>
           <label><span>截止时间（可选）</span><input name="dueAt" type="datetime-local"></label>
-          <label><span>下发范围</span><select name="scope"><option value="class">全班</option>${ui.classroom.groups.map((group) => `<option value="group:${escapeHtml(group.id)}">小组：${escapeHtml(group.name)}</option>`).join("")}${ui.classroom.roster.filter((member) => member.status === "active").map((member) => `<option value="student:${escapeHtml(member.id)}">学生：${escapeHtml(member.displayName)}</option>`).join("")}</select></label>
+          <label><span>下发范围</span><select name="scope" required><option value="class">全班</option>${ui.classroom.groups.map((group) => `<option value="group:${escapeHtml(group.id)}">小组：${escapeHtml(group.name)}</option>`).join("")}${ui.classroom.roster.filter((member) => member.status === "active").map((member) => `<option value="student:${escapeHtml(member.id)}">学生：${escapeHtml(member.displayName)}</option>`).join("")}</select></label>
           <fieldset class="classroom-question-picker"><legend>题库选题</legend>
             <div class="classroom-picker-filters">
               <label><span>搜索题名、章节或知识点</span><input data-classroom-picker="search" value="${escapeHtml(ui.classroom.picker.search)}" placeholder="输入关键词"></label>
@@ -3257,13 +3341,15 @@
           <button type="submit"${disabled}>${ui.classroom.busy ? "正在处理…" : "保存作业"}</button>
         </form>
       </section>
-      <section class="classroom-assignment-status" id="classroom-assignment-status"><header><h3>作业与提交</h3><strong>${published.length} 份已发布</strong></header>
+      <section class="classroom-assignment-status" id="classroom-assignment-status"><header><h3>作业与提交</h3><strong>${ui.classroom.assignmentsLoaded ? published.length + " 份已发布" : "作业读取失败，请刷新"}</strong></header>
         ${ui.classroom.assignments.map((assignment) => {
           const submissions = ui.classroom.classSubmissions.filter((item) => item.assignmentId === assignment.id);
           return `<article><strong>${escapeHtml(assignment.title)}</strong><span>${escapeHtml(assignment.status)} · ${assignment.questionIds.length} 题 · ${ui.classroom.classSubmissionsLoaded ? `${submissions.length} 次提交` : "提交记录待同步"}${assignment.dueAt ? ` · 截止 ${escapeHtml(new Date(assignment.dueAt).toLocaleString("zh-CN"))}` : ""}</span><small>${escapeHtml(assignment.target || "")}</small></article>`;
-        }).join("") || "<p>尚无作业。可从上方题库选择题目。</p>"}
+        }).join("") || (ui.classroom.assignmentsLoaded ? "<p>尚无作业。可从上方题库选择题目。</p>" : "")}
       </section>
-      ${renderClassroomAnalytics(analytics)}
+      ${!ui.classroom.reviewCasesLoaded || !ui.classroom.assignmentsLoaded
+        ? '<section class="classroom-analytics" data-classroom-analytics>班级数据尚未核实，暂停学情统计。</section>'
+        : renderClassroomAnalytics(analytics)}
       <section class="classroom-roster" id="classroom-roster">
         <header><div><span>逐级管理</span><h3>学生花名册</h3></div><strong>${ui.classroom.roster.length} 人</strong></header>
         ${ui.classroom.roster.map((member) => `
@@ -3277,12 +3363,13 @@
           </article>`).join("") || '<div class="classroom-empty"><strong>暂无学生</strong><p>生成邀请码后，学生提交加入申请；教师批准后才成为有效成员。</p></div>'}
       </section>
       <section class="classroom-learning-summary" id="classroom-learning-summary">
-        <header><div><span>CLASS LEARNING EVIDENCE</span><h3>班级学情摘要</h3></div><strong>${ui.classroom.learningSummary.length} 名已同步学生</strong></header>
+        <header><div><span>CLASS LEARNING EVIDENCE</span><h3>班级学情摘要</h3></div><strong>${ui.classroom.summaryLoaded ? ui.classroom.learningSummary.filter(row => row.attemptCount > 0 || row.examCount > 0).length + " 名有学习记录的学生" : "摘要读取失败，请刷新"}</strong></header>
         <p>仅显示同步到服务端的证据摘要，不做学生排名；空值表示尚未同步或证据不足。</p>
         <div class="classroom-summary-grid">${ui.classroom.learningSummary.map((item) => `<article><strong>${escapeHtml(item.displayName)}</strong><span>正式作答 ${item.attemptCount || 0} 次 · 试卷 ${item.examCount || 0} 份</span><small>待人工复核 ${item.pendingReviewCount || 0} 项 · 最近证据 ${escapeHtml(item.lastEvidenceAt ? new Date(item.lastEvidenceAt).toLocaleString("zh-CN") : "无")}</small></article>`).join("") || "<p>当前班级没有可读取的学习摘要。</p>"}</div>
       </section>
       <section class="classroom-review-cases" id="classroom-review-cases">
-        <header><div><span>TEACHER REVIEW</span><h3>待教师复核</h3></div><strong>${ui.classroom.reviewCases.length} 项</strong></header>
+        <header><div><span>TEACHER REVIEW</span><h3>待教师复核</h3></div><strong>${pending == null ? "待同步" : pending + " 项"}</strong></header>
+        ${pending == null ? `<p data-review-load-error class="classroom-message error" role="alert">复核队列读取失败，待批改数量未知。${ui.classroom.reviewsConfirmedAt ? "上次成功读取于 " + escapeHtml(new Date(ui.classroom.reviewsConfirmedAt).toLocaleString("zh-CN")) : "本班尚无成功读取记录"}。草稿已保留。<button type="button" data-classroom-action="refresh"${disabled}>重试读取</button></p>` : `
         <p>自动分析只提供待判断线索；提交复核决定后才会写入服务端审核状态。</p>
         ${ui.classroom.reviewCases.map((item) => `<form class="classroom-review-form" data-classroom-review-form="${escapeHtml(item.id)}">
           <div><strong>${escapeHtml(item.studentDisplayName || "学生作答")}</strong><span>作业 ${escapeHtml(ui.classroom.assignments.find((assignment) => assignment.id === item.assignmentId)?.title || item.assignmentId)} · 第 ${item.submissionVersion || 1} 次提交 · ${escapeHtml(new Date(item.submittedAt).toLocaleString("zh-CN"))}</span>
@@ -3293,7 +3380,7 @@
           <label><span>分数</span><input name="score" type="number" min="0" max="100" step="0.5" value="${item.currentScore == null ? "" : escapeHtml(item.currentScore)}" required></label>
           <label><span>教师理由与订正要求</span><textarea name="reason" maxlength="1000" required placeholder="指出错误位置、规律适用条件与下一步修改方法"></textarea></label>
           <button type="submit"${disabled}>提交复核</button>
-        </form>`).join("") || "<p>当前没有待教师复核的提交。</p>"}
+        </form>`).join("") || "<p>当前没有待教师复核的提交。</p>"}` }
       </section>`;
   }
 
@@ -3309,6 +3396,25 @@
       ui.classroom.error = true;
       ui.classroom.message = `本机作业草稿无法读取：${error?.message || "存储错误"}`;
       return { answers: {} };
+    }
+  }
+
+  function reconcileAssignmentDraft(assignmentId, history) {
+    const draft = readAssignmentDraft(assignmentId);
+    if (!draft.clientEntityId) return;
+    const accepted = history.find(row => row.clientEntityId === draft.clientEntityId);
+    if (!accepted) return;
+    const store = window.PhysicsStudioStorageRepository;
+    const matches = Array.isArray(accepted.answers) && accepted.answers.length > 0
+      && accepted.answers.every(row => {
+        const saved = draft.answers?.[row.questionId];
+        return saved?.response?.trim() === row.response && (saved.steps || "").trim() === (row.steps || "");
+      });
+    if (matches) store.removeItem(assignmentDraftKey(assignmentId));
+    else {
+      // A v4.3.1 queued draft may already contain edits to a returned version.
+      // Keep the answers, but never send those edits with the first receipt's ID.
+      store.setJson(assignmentDraftKey(assignmentId), { answers: draft.answers, updatedAt: draft.updatedAt });
     }
   }
 
@@ -3349,7 +3455,7 @@
     const questions = (assignment.questionIds || []).map((id) => snapshotMap.get(id) || local.get(id)).filter(Boolean);
     const missing = questions.length !== assignment.questionIds?.length || !questions.length;
     const canCorrect = !latest || latest.status === "returned";
-    const queued = Boolean(draft.queued && !latest);
+    const queued = Boolean(draft.queued);
     const receiptReady = ui.classroom.studentSubmissionsLoaded;
     const priorAnswers = new Map((latest?.answers || []).map((answer) => [answer.questionId, answer]));
     return `<section class="student-assignment-detail">
@@ -3439,7 +3545,10 @@
         ui.classroom.classSubmissions = [];
         ui.classroom.classSubmissionsLoaded = false;
       }
-    }, showMessage ? "班级数据已刷新。" : "", false);
+      ui.classroom.message = showMessage ? "班级数据已刷新。" : "";
+      if (ui.classroom.selectedClassId && ["teacher", "administrator"].includes(role)
+        && !ui.classroom.reviewCasesLoaded) ui.classroom.message = "复核队列读取失败，请重试。";
+    }, "", false);
   }
 
   async function syncClassroomSilently() {
@@ -3459,8 +3568,9 @@
         await loadStudentAssignments(ui.classroom.selectedClassId);
         await syncStudentLearningData(client, ui.classroom.selectedClassId);
       }
-      ui.classroom.error = false;
-      ui.classroom.message = "班级状态已自动同步。";
+      ui.classroom.error = Boolean(ui.classroom.selectedClassId && ["teacher", "administrator"].includes(role)
+        && !ui.classroom.reviewCasesLoaded);
+      ui.classroom.message = ui.classroom.error ? "复核队列读取失败，请重试。" : "班级状态已自动同步。";
     } catch (error) {
       if (classroomDialog?.open) {
         ui.classroom.error = true;
@@ -3474,8 +3584,19 @@
 
   async function loadClassroomDetail(classId) {
     const client = window.PhysicsStudioClassroom;
+    const scope = teacherScope(classId);
+    if (ui.classroom.reviewScope !== scope) {
+      ui.classroom.reviewScope = scope;
+      ui.classroom.reviewsConfirmedAt = "";
+      ui.classroom.reviewCases = [];
+      ui.classroom.reviewCasesLoaded = false;
+    }
     const optionalClassCall = (call, label) => Promise.resolve()
       .then(call)
+      .then(result => {
+        if (!Array.isArray(result?.items) || result.nextCursor) throw new Error("未取得完整数据");
+        return result;
+      })
       .catch((error) => {
         console.warn(`${label}读取失败；保留已有班级功能。`, error);
         return { items: [], loadFailed: true };
@@ -3488,10 +3609,15 @@
         : Promise.resolve({ items: [] }),
       typeof client.listReviewCases === "function"
         ? optionalClassCall(() => client.listReviewCases(classId), "教师复核队列")
-        : Promise.resolve({ items: [] }),
+        : Promise.resolve({ items: [], loadFailed: true }),
       client.listAssignments ? optionalClassCall(() => client.listAssignments(classId), "班级作业") : Promise.resolve({ items: [] }),
       client.listClassSubmissions ? optionalClassCall(() => client.listClassSubmissions(classId), "作业提交") : Promise.resolve({ items: [] })
     ]);
+    if (classId !== ui.classroom.selectedClassId || scope !== teacherScope(classId)) return;
+    ui.classroom.reviewCasesLoaded = !reviews.loadFailed;
+    ui.classroom.assignmentsLoaded = !assignments.loadFailed;
+    ui.classroom.summaryLoaded = !summary.loadFailed;
+    if (ui.classroom.reviewCasesLoaded) ui.classroom.reviewsConfirmedAt = new Date().toISOString();
     ui.classroom.roster = Array.isArray(roster?.items) ? roster.items : [];
     ui.classroom.groups = Array.isArray(groups?.items) ? groups.items : [];
     ui.classroom.learningSummary = Array.isArray(summary?.items) ? summary.items : [];
@@ -3512,6 +3638,7 @@
       ui.classroom.studentSubmissionScope = scope;
     }
     ui.classroom.studentSubmissionsLoaded = false;
+    if (navigator.onLine !== false && client.syncStatus?.().pending) await client.flushSyncQueue?.();
     const [response, variantResponse, submissionResponse] = await Promise.all([
       client.listAssignments(classId),
       client.listVariantSets ? client.listVariantSets(classId).catch(() => ({ items: [] })) : Promise.resolve({ items: [] }),
@@ -3524,6 +3651,9 @@
         submissionResponse.items.filter((item) => item.assignmentId === assignment.id).sort((left, right) =>
           Number(left.version || 0) - Number(right.version || 0))
       ]));
+      for (const [assignmentId, history] of Object.entries(ui.classroom.assignmentSubmissions)) {
+        reconcileAssignmentDraft(assignmentId, history);
+      }
       ui.classroom.studentSubmissionsLoaded = true;
       ui.classroom.studentSubmissionsConfirmedAt = new Date().toISOString();
     }
@@ -3615,16 +3745,11 @@
   }
 
   async function syncStudentLearningData(client, classId) {
-    if (!engine?.buildLearningSyncPayload || !client?.syncLearning) return;
+    if (!engine?.buildLearningSyncPayload || !client?.syncLearningHistory) return;
     const state = engine.loadState();
     const questions = window.PhysicsStudioApp?.getQuestions?.() || [];
     try {
-      const payload = engine.buildLearningSyncPayload(state, questions, state.activeProfileId, { limit: 100 });
-      const result = await client.syncLearning(classId, payload);
-      if (engine.buildExamSyncPayload && state.examRecords?.some((item) => item.profileId === state.activeProfileId)) {
-        const examPayload = engine.buildExamSyncPayload(state, state.activeProfileId, { limit: 100 });
-        await client.syncExamRecords(classId, examPayload);
-      }
+      const result = await client.syncLearningHistory(classId, state, questions);
       const sync = client.syncStatus?.();
       ui.classroom.learningSyncOverride = null;
       if (sync) ui.classroom.message = result?.queued ? `学习数据：${sync.label}。${sync.detail}` : `学习数据：${sync.label}。`;
@@ -3734,7 +3859,9 @@
         if (!questionIds.length || questionItems.length !== questionIds.length) {
           throw new Error("请从完整题库中至少选择一道可下发的题目。");
         }
-        const scope = String(values.get("scope") || "class");
+        const scope = String(values.get("scope") || "");
+        if (scope !== "class" && ![...form.elements.namedItem("scope").options].some(opt =>
+          opt.value && opt.value === scope && !opt.disabled)) throw new Error("请选择有效的下发对象。");
         const [scopeType, scopeId] = scope.split(":");
         const targetType = ["group", "student"].includes(scopeType) ? scopeType : "class";
         const created = await client.createAssignment(classId, {
@@ -3750,6 +3877,7 @@
           publish: values.get("publish") === "on"
         });
         if (!created?.queued) {
+          clearTeacherDraft(teacherDraftKey());
           ui.classroom.selectedQuestionIds = [];
           await loadClassroomDetail(classId);
         }
@@ -3781,10 +3909,20 @@
         return;
       }
       const saved = readAssignmentDraft(assignmentId);
-      const clientEntityId = saved.clientEntityId || `assignment-${crypto.randomUUID()}`;
+      const previous = ui.classroom.assignmentSubmissions[assignmentId]?.at(-1);
+      if (saved.queued || (previous && previous.status !== "returned")) return;
+      const submissionBase = { id: previous?.id || null, version: previous?.version || 0 };
+      const retry = saved.submissionBase?.id === submissionBase.id
+        && saved.submissionBase?.version === submissionBase.version
+        && saved.sentAnswers === JSON.stringify(currentAnswers);
+      const clientEntityId = retry ? saved.clientEntityId : `assignment-${crypto.randomUUID()}`;
+      const idempotencyKey = retry ? saved.idempotencyKey : crypto.randomUUID();
+      const pending = { ...saved, clientEntityId, idempotencyKey, submissionBase,
+        sentAnswers: JSON.stringify(currentAnswers), updatedAt: new Date().toISOString() };
       await runClassroomAction(async () => {
+        window.PhysicsStudioStorageRepository.setJson(assignmentDraftKey(assignmentId), pending);
         const result = await client.submitAssignment(assignmentId, {
-          clientEntityId,
+          clientEntityId, idempotencyKey, submissionBase,
           answers: currentAnswers.map((answer) => ({
             ...answer,
             startedAt: saved.answers?.[answer.questionId]?.startedAt || new Date().toISOString(),
@@ -3793,7 +3931,7 @@
         });
         if (result?.queued) {
           window.PhysicsStudioStorageRepository?.setJson?.(assignmentDraftKey(assignmentId), {
-            ...saved, clientEntityId, queued: true, updatedAt: new Date().toISOString()
+            ...pending, queued: true
           });
           ui.classroom.message = "逐题答案已在本机排队，尚未由服务端确认；请恢复网络后查看状态。";
         } else {
@@ -3806,6 +3944,8 @@
       const reviewId = form.dataset.classroomReviewForm;
       await runClassroomAction(async () => {
         const item = ui.classroom.reviewCases.find((entry) => entry.id === reviewId);
+        if (!item || !ui.classroom.reviewCasesLoaded) throw new Error("复核队列尚未核实，请刷新。");
+        const draftKey = teacherDraftKey(reviewId);
         const perQuestionScores = (item?.answers || []).map((answer) => ({
           questionId: answer.questionId,
           score: values.get(`questionScore:${answer.questionId}`) === "" ? null : Number(values.get(`questionScore:${answer.questionId}`))
@@ -3817,6 +3957,7 @@
           reason: values.get("reason"),
           annotation: { rubric: "教师按题目过程与结果复核；空题分表示未单独量化。" }
         }, ui.classroom.selectedClassId);
+        clearTeacherDraft(draftKey);
         await loadClassroomDetail(ui.classroom.selectedClassId);
       }, "教师复核决定已提交。", false);
     }
@@ -3958,6 +4099,7 @@
   }
 
   async function handleClassroomChange(event) {
+    if (!event.target.matches("[data-classroom-question]")) saveTeacherDraft(event.target.form);
     const picker = event.target.closest("[data-classroom-picker]");
     if (picker) {
       ui.classroom.picker[picker.dataset.classroomPicker] = picker.value;
@@ -3978,6 +4120,7 @@
         return;
       }
       ui.classroom.selectedQuestionIds = [...chosen];
+      saveTeacherDraft(question.form);
       const summary = classroomDialog.querySelector(".classroom-picker-summary");
       if (summary) summary.textContent = `已选 ${chosen.size} 题 · 可继续筛选或保存作业`;
       return;
@@ -4005,6 +4148,7 @@
   }
 
   function handleClassroomInput(event) {
+    saveTeacherDraft(event.target.form);
     const assignmentField = event.target.closest("[data-assignment-question]");
     if (assignmentField) {
       clearTimeout(assignmentDraftTimer);

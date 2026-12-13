@@ -5,7 +5,7 @@ const { pathToFileURL } = require("node:url");
 const { launchBrowser } = require("./browser-launcher.cjs");
 
 const project = path.resolve(__dirname, "..");
-const outputDirectory = path.join(project, "qa-output", "targeted-teacher-flow");
+const outputDirectory = process.env.PHYSICS_QA_OUTPUT || path.join(project, "qa-output", "targeted-teacher-flow");
 const learningLabSource = fs.readFileSync(path.join(project, "learning-lab.js"), "utf8");
 assert.match(learningLabSource, /draftToken: engine\.createId\("roster-draft"\)/,
   "each roster import preview must have an isolated draft batch token");

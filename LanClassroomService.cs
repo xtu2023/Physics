@@ -13,8 +13,8 @@ using System.Web.Script.Serialization;
 
 [assembly: System.Reflection.AssemblyTitle("费曼物理班级服务")]
 [assembly: System.Reflection.AssemblyProduct("费曼物理")]
-[assembly: System.Reflection.AssemblyVersion("4.3.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("4.3.1.0")]
+[assembly: System.Reflection.AssemblyVersion("4.3.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("4.3.2.0")]
 
 internal static class LanClassroomProgram
 {
@@ -627,11 +627,11 @@ internal sealed class ClassroomStore
                 return item.AssignmentId == assignmentId && item.StudentId == student.Id
                     && item.ClientEntityId == clientEntityId;
             });
-            if (existing != null) return SubmissionJson(existing);
             object rawAnswers;
             if (!body.TryGetValue("answers", out rawAnswers) || !(rawAnswers is IList))
                 throw new ClientError(400, "validation_error", "必须提交真实逐题作答。");
             IList answers = (IList)rawAnswers;
+            if (existing != null && answers.Count == 0) return SubmissionJson(existing);
             if (assignment.QuestionIds.Count == 0 || answers.Count != assignment.QuestionIds.Count)
                 throw new ClientError(400, "validation_error", "必须完成作业中的每一道题。");
             HashSet<string> seenAnswers = new HashSet<string>(StringComparer.Ordinal);
@@ -652,6 +652,12 @@ internal sealed class ClassroomStore
                 answer.TryGetValue("hintViewCount", out hintCount);
                 canonical["hintViewCount"] = hintCount is int && (int)hintCount >= 0 ? hintCount : 0;
                 canonicalAnswers.Add(canonical);
+            }
+            if (existing != null)
+            {
+                if (existing.AnswersJson != JsonCodec.Serialize(canonicalAnswers))
+                    throw new ClientError(409, "submission_id_conflict", "订正作答需要新提交编号。");
+                return SubmissionJson(existing);
             }
             SubmissionRecord latest = null;
             foreach (SubmissionRecord prior in data.Submissions)
@@ -942,6 +948,37 @@ internal sealed class ClassroomStore
         }
     }
 
+    // A newer local assessment may revise grading, never the student's answer.
+    // A v4.3.1 masked topic can be migrated without changing the attempt ID.
+    private static bool CanUpdateAttempt(LearningRecord saved, Dictionary<string, object> incoming)
+    {
+        Dictionary<string, object> old = JsonCodec.Object(saved.PayloadJson);
+        Dictionary<string, object> next = new Dictionary<string, object>(incoming);
+        object before, after;
+        old.TryGetValue("reviewRevision", out before);
+        next.TryGetValue("reviewRevision", out after);
+        int previous = before is int ? (int)before : 0;
+        int revision = after is int ? (int)after : 0;
+        if (revision < previous) return false;
+        if (revision > previous)
+        {
+            foreach (string field in new[] { "reviewRevision", "score", "gradingStatus", "verificationIssues", "teacherReviewStatus" })
+            {
+                old.Remove(field);
+                next.Remove(field);
+            }
+        }
+        object a, b;
+        if (old.TryGetValue("knowledgePointIds", out a) && next.TryGetValue("knowledgePointIds", out b)
+            && a is IList && b is IList && ((IList)a).Count == 1 && ((IList)b).Count == 1
+            && Convert.ToString(((IList)b)[0]).StartsWith("kp.u.", StringComparison.Ordinal)
+            && !Convert.ToString(((IList)a)[0]).StartsWith("kp.u.", StringComparison.Ordinal))
+        {
+            old["knowledgePointIds"] = b;
+        }
+        return JsonCodec.Serialize(old) == JsonCodec.Serialize(next);
+    }
+
     public Dictionary<string, object> AcceptLearningSync(
         string classId, string authorization, Dictionary<string, object> body, bool exams)
     {
@@ -960,7 +997,9 @@ internal sealed class ClassroomStore
             IList records = body.ContainsKey(key) ? body[key] as IList : null;
             if (records == null || records.Count > 100)
                 throw new ClientError(400, "validation_error", "学习记录列表无效。");
-            List<LearningRecord> additions = new List<LearningRecord>();
+            List<LearningRecord> original = data.LearningRecords;
+            List<LearningRecord> staged = new List<LearningRecord>(original);
+            int accepted = 0;
             int duplicates = 0;
             foreach (object value in records)
             {
@@ -973,17 +1012,14 @@ internal sealed class ClassroomStore
                 string kind = exams ? "exam" : "attempt";
                 string payload = JsonCodec.Serialize(item);
                 string hash = SecurityTokens.Sha256(payload);
-                LearningRecord previous = data.LearningRecords.Find(delegate(LearningRecord record)
+                LearningRecord previous = staged.Find(delegate(LearningRecord record)
                     { return record.ClassId == classroom.Id && record.StudentId == student.Id
                         && record.Kind == kind && record.ClientEntityId == id; });
-                if (previous == null) previous = additions.Find(delegate(LearningRecord record)
-                    { return record.ClientEntityId == id && record.Kind == kind; });
                 if (previous != null)
                 {
-                    if (previous.PayloadHash != hash)
+                    if (previous.PayloadHash == hash) { duplicates++; continue; }
+                    if (exams || previous.ProfileClientEntityId != profileId || !CanUpdateAttempt(previous, item))
                         throw new ClientError(409, "sync_conflict", "相同学习记录编号对应不同内容。");
-                    duplicates++;
-                    continue;
                 }
                 LearningRecord next = new LearningRecord();
                 next.ClassId = classroom.Id;
@@ -996,18 +1032,19 @@ internal sealed class ClassroomStore
                 next.CompletedAt = exams ? BodyText(item, "occurredOn") : BodyText(item, "completedAt");
                 next.PayloadHash = hash;
                 next.PayloadJson = payload;
-                additions.Add(next);
+                if (previous == null) staged.Add(next);
+                else staged[staged.IndexOf(previous)] = next;
+                accepted++;
             }
-            data.LearningRecords.AddRange(additions);
-            try { if (additions.Count > 0) SaveLocked(); }
-            catch
+            if (accepted > 0)
             {
-                foreach (LearningRecord record in additions) data.LearningRecords.Remove(record);
-                throw;
+                data.LearningRecords = staged;
+                try { SaveLocked(); }
+                catch { data.LearningRecords = original; throw; }
             }
             Dictionary<string, object> result = new Dictionary<string, object>();
             result["profileId"] = student.Id;
-            result["accepted"] = additions.Count;
+            result["accepted"] = accepted;
             result["duplicates"] = duplicates;
             result["conflicts"] = new List<object>();
             result["lastAcceptedAt"] = DateTime.UtcNow.ToString("o");

@@ -8,7 +8,7 @@ const { installQaActivationStub, launchBrowser } = require("./browser-launcher.c
 
 const root = path.resolve(__dirname, "..");
 const legacySolutions = require("./fixtures/legacy-damaged-solutions.json");
-const screenshotDirectory = path.join(root, "发布", "QA", "student-v4-mobile");
+const screenshotDirectory = process.env.PHYSICS_QA_OUTPUT || path.join(root, "发布", "QA", "student-v4-mobile");
 
 (async () => {
   const browser = await launchBrowser({ headless: true, args: ["--allow-file-access-from-files"] });

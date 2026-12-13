@@ -142,6 +142,7 @@
       if (!question || !document.body.classList.contains("role-student")) return;
       if (lab.session?.questionId === question.id) {
         lab.session.solutionViewed = true;
+        if (!lab.session.firstResponse) lab.session.solutionViewedBeforeFirst = true;
         lab.session.hintLevel = 5;
         void persistPracticeDraft();
         return;
@@ -929,7 +930,7 @@
           <h3>${escapeHtml(question.title)}</h3>
           <p id="practiceDraftStatus" role="status">${session.restoredDraft ? "已恢复本机草稿；尚未提交，不计学习证据。" : "作答输入会自动保存在本机；草稿不计完成。"}</p>
           ${session.firstResponse ? `<p class="practice-evidence-note">首答已保留；再次检查属于订正，不会覆盖首次评分。</p>` : ""}
-          ${session.solutionViewedBeforeFirst ? `<p class="practice-evidence-note">已查看本题解析；本次作答不计为独立正确证据。</p>` : ""}
+          ${session.solutionViewedBeforeFirst ? `<p class="practice-evidence-note">已查看解析或距上次作答不足 24 小时，本次作答不计为独立正确证据。</p>` : ""}
           <button class="lab-secondary-button" data-lab-action="save-practice-draft" type="button">保存草稿</button>
           <div class="tutor-stem">${escapeHtml(question.content)}</div>
           ${Array.isArray(question.examPoints) ? `
@@ -3946,19 +3947,23 @@
 
   function newSession(question) {
     const draft = engine.getPracticeDraft(lab.state, question.id);
-    const priorAttempt = (lab.state.attempts || []).some((attempt) => attempt.profileId === lab.state.activeProfileId
-      && attempt.questionId === question.id);
+    // Keep same-session corrections separate from a delayed, closed-book retest.
+    const start = Date.parse(draft?.originalStartedAt || "") || Date.now();
+    const minimumGap = engine.masteryRules.minimumRetentionIntervalHours * 3600000;
+    const recentAttempt = (lab.state.attempts || []).some(attempt =>
+      attempt.profileId === lab.state.activeProfileId && attempt.questionId === question.id
+      && start - Date.parse(attempt.completedAt || attempt.createdAt) < minimumGap);
     const solutionViewedBeforeFirst = draft?.firstResponse
       ? draft.firstResponse.solutionViewed === true
-      : draft?.solutionViewed === true || priorAttempt;
+      : draft?.solutionViewed === true || recentAttempt;
     return {
       ...draft,
       questionId: question.id,
       profileId: lab.state.activeProfileId,
       startedAt: Date.now() - (Number(draft?.elapsedSeconds) || 0) * 1000,
       restoredDraft: Boolean(draft),
-      hintLevel: solutionViewedBeforeFirst ? 5 : draft?.hintLevel || 0,
-      solutionViewed: draft?.solutionViewed === true || priorAttempt,
+      hintLevel: draft?.hintLevel || 0,
+      solutionViewed: draft?.solutionViewed === true || recentAttempt,
       solutionViewedBeforeFirst,
       firstResponse: draft?.firstResponse || null,
       answerRevisions: Array.isArray(draft?.answerRevisions) ? draft.answerRevisions : [],
@@ -4117,7 +4122,7 @@
       grading,
       checkedAt: new Date().toISOString(),
       hintLevel: lab.session.hintLevel,
-      solutionViewed: lab.session.solutionViewedBeforeFirst === true
+      solutionViewed: lab.session.solutionViewedBeforeFirst === true || lab.session.hintLevel >= 5
     };
     if (!lab.session.firstResponse) lab.session.firstResponse = checked;
     else if ((lab.session.answerRevisions.at(-1)?.answer || lab.session.firstResponse.answer) !== checked.answer) {

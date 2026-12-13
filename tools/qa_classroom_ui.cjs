@@ -5,7 +5,7 @@ const { pathToFileURL } = require("node:url");
 const { launchBrowser } = require("./browser-launcher.cjs");
 
 const project = path.resolve(__dirname, "..");
-const outputDirectory = path.join(project, "qa-output", "classroom-ui");
+const outputDirectory = process.env.PHYSICS_QA_OUTPUT || path.join(project, "qa-output", "classroom-ui");
 const classId = "11111111-1111-4111-8111-111111111111";
 const createdClassId = "88888888-8888-4888-8888-888888888888";
 const membershipId = "22222222-2222-4222-8222-222222222222";
@@ -209,6 +209,8 @@ async function installServerMock(page, role, calls) {
       if (!Array.isArray(body.answers) || body.answers.length !== 3 || body.answers.some((answer) => !answer.questionId || !answer.response)) {
         return json(route, 400, { code: "answer_required", message: "Three real answers required" });
       }
+      const replay = sharedWork.submissions.find(row => row.clientEntityId === body.clientEntityId);
+      if (replay) return json(route, 201, replay);
       const prior = sharedWork.submissions.at(-1);
       if (prior && prior.status !== "returned") return json(route, 409, { code: "submission_already_active" });
       const item = {
@@ -243,6 +245,7 @@ async function installServerMock(page, role, calls) {
       return json(route, 200, { items: [], nextCursor: null });
     }
     if (activeClassId && url.pathname === `/v1/classes/${activeClassId}/review-cases` && method === "GET") {
+      if (sharedWork.reviewFailure) return json(route, 503, { code: "unavailable" });
       return json(route, 200, { items: sharedWork.reviews.filter((item) => item.status === "pending"), nextCursor: null });
     }
     if (url.pathname.startsWith("/v1/review-cases/") && method === "PATCH") {
@@ -496,11 +499,17 @@ async function login(page, loginName) {
     await student.page.locator("[data-classroom-open-assignment]").first().click();
     const answerFields = student.page.locator('[data-assignment-field="response"]');
     assert.equal(await answerFields.count(), 3);
+    await studentContext.setOffline(true);
     await answerFields.nth(0).fill("2 m/s");
     await answerFields.nth(1).fill("合力改变速度");
     await answerFields.nth(2).fill("机械能守恒须检查非保守力做功");
     await student.page.locator('[data-classroom-assignment-answer-form] button[type="submit"]').click();
-    await student.page.getByText("逐题作答已由服务端确认，等待教师批改。", { exact: true }).waitFor();
+    await student.page.getByText(/逐题答案已在本机排队/).first().waitFor();
+    assert.equal(sharedWork.submissions.length, 0);
+    await studentContext.setOffline(false);
+    await student.page.waitForFunction(() => PhysicsStudioClassroom.syncStatus().pending === 0);
+    await student.page.locator('[data-classroom-action="refresh"]').first().click();
+    await student.page.getByText("提交与订正历史（1 次）", { exact: true }).waitFor();
     assert.equal(sharedWork.submissions.length, 1);
     assert.equal(sharedWork.submissions[0].answers.length, 3);
     sharedWork.studentReceiptFailure = true;
@@ -534,6 +543,38 @@ async function login(page, loginName) {
     await teacher.page.locator('[data-classroom-review-form] select[name="decision"]').selectOption("return");
     await teacher.page.locator('[data-classroom-review-form] input[name="score"]').fill("60");
     await teacher.page.locator('[data-classroom-review-form] textarea[name="reason"]').fill("请补充受力对象和规律适用条件。");
+    // 04. Network recovery shares the 60 second timer's refresh handler.
+    const assignmentForm = teacher.page.locator("#classroomAssignmentForm");
+    const scope = assignmentForm.locator('[name="scope"]');
+    await assignmentForm.locator('[name="title"]').fill("复测作业");
+    await scope.selectOption("group:" + groupId);
+    await assignmentForm.locator('[name="publish"]').uncheck();
+    await assignmentForm.locator("[data-classroom-question]").first().check();
+    await teacher.page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await teacher.page.getByText("班级状态已自动同步。", { exact: true }).waitFor();
+    assert.equal(await scope.inputValue(), "group:" + groupId);
+    assert.equal(await assignmentForm.locator('[name="title"]').inputValue(), "复测作业");
+    assert.equal(await assignmentForm.locator('[name="publish"]').isChecked(), false);
+    assert.equal(await assignmentForm.locator("[data-classroom-question]:checked").count(), 1);
+    const reviewForm = teacher.page.locator("[data-classroom-review-form]");
+    assert.equal(await reviewForm.locator('[name="score"]').inputValue(), "60");
+    assert.equal(await reviewForm.locator('[name="decision"]').inputValue(), "return");
+    assert.match(await reviewForm.locator('[name="reason"]').inputValue(), /受力对象/);
+    // 07. Failed fetch cannot produce a zero pending count or actionable stale review.
+    sharedWork.reviewFailure = true;
+    await teacher.page.locator('[data-classroom-action="refresh"]').first().click();
+    const failure = teacher.page.locator("[data-review-load-error]");
+    await failure.waitFor({timeout:5000});
+    assert.match(await failure.innerText(), /上次成功/);
+    assert.doesNotMatch(await teacher.page.locator("#classroom-review-cases").innerText(), /当前没有|0 项/);
+    assert.equal(await reviewForm.count(), 0);
+    assert.match(await teacher.page.locator("[data-classroom-analytics]").innerText(), /暂停学情统计/);
+    assert.equal(await teacher.page.getByText("班级数据已刷新。", { exact: true }).count(), 0);
+    sharedWork.reviewFailure = false;
+    await failure.locator("button").click();
+    await reviewForm.waitFor();
+    assert.equal(await reviewForm.locator('[name="score"]').inputValue(), "60");
+    assert.equal(await reviewForm.locator('[name="decision"]').inputValue(), "return");
     await teacher.page.locator('[data-classroom-review-form] button[type="submit"]').click();
     try {
       await teacher.page.getByText("教师复核决定已提交。", { exact: true }).waitFor({ timeout: 6_000 });
@@ -548,6 +589,8 @@ async function login(page, loginName) {
     assert.equal(sharedWork.submissions.length, 2);
     assert.equal(sharedWork.submissions[0].status, "returned");
     assert.equal(sharedWork.submissions[1].version, 2);
+    assert.notEqual(sharedWork.submissions[1].clientEntityId, sharedWork.submissions[0].clientEntityId);
+    assert.match(sharedWork.submissions[1].answers[1].response, /牛顿第二定律/);
     await teacher.page.locator('[data-classroom-action="refresh"]').click();
     await teacher.page.locator('[data-classroom-review-form]').waitFor();
     assert.match(await teacher.page.locator('[data-classroom-review-form]').innerText(), /合力改变速度/);

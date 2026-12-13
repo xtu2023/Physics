@@ -153,12 +153,20 @@ public final class LanClassroomTransportHarness {
       require(repeatedJoin.status == 200 && repeatedJoin.bodyText.indexOf(studentOne) >= 0, 20);
       studentAccess = field(repeatedJoin.bodyText, "accessToken");
 
-      String learningBody = "{\"profile\":{\"clientEntityId\":\"profile-lan-a\",\"displayName\":\"Student-A\",\"grade\":\"高一\",\"curriculumVersion\":\"4.3.0\"},\"attempts\":[{\"clientEntityId\":\"attempt-lan-a-1\",\"questionId\":\"q-motion\",\"gradingStatus\":\"incorrect\",\"completedAt\":\"2026-11-20T10:00:00.000Z\",\"finalAnswer\":\"2 m/s\"}]}";
+      String learningBody = "{\"profile\":{\"clientEntityId\":\"profile-lan-a\",\"displayName\":\"Student-A\",\"grade\":\"高一\",\"curriculumVersion\":\"4.3.0\"},\"attempts\":[{\"clientEntityId\":\"attempt-lan-a-1\",\"questionId\":\"q-motion\",\"gradingStatus\":\"incorrect\",\"completedAt\":\"2026-11-20T10:00:00.000Z\",\"finalAnswer\":\"2 m/s\",\"knowledgePointIds\":[\"kp:----\"]}]}";
       String learningPath = "/v1/classes/" + classId + "/learning/sync";
       LanClassroomTransport.Response firstLearning = call(learningPath, "POST", "Bearer " + studentAccess, learningBody);
       require(firstLearning.status == 200 && firstLearning.bodyText.indexOf("\"accepted\":1") >= 0, 48);
       LanClassroomTransport.Response repeatLearning = call(learningPath, "POST", "Bearer " + studentAccess, learningBody);
       require(repeatLearning.status == 200 && repeatLearning.bodyText.indexOf("\"duplicates\":1") >= 0, 49);
+      String migratedBody = learningBody.replace("kp:----", "kp.u.006b0070003a673a68b08fd052a8");
+      require(call(learningPath, "POST", "Bearer " + studentAccess, migratedBody).bodyText.contains("\"accepted\":1"), 56);
+      String reviewedBody = migratedBody.replace("\"incorrect\"", "\"correct\",\"score\":100,\"reviewRevision\":1");
+      require(call(learningPath, "POST", "Bearer " + studentAccess, reviewedBody).bodyText.contains("\"accepted\":1"), 57);
+      require(call(learningPath, "POST", "Bearer " + studentAccess, reviewedBody).bodyText.contains("\"duplicates\":1"), 58);
+      require(call(learningPath, "POST", "Bearer " + studentAccess, migratedBody).status == 409, 59);
+      require(call(learningPath, "POST", "Bearer " + studentAccess, reviewedBody.replace("2 m/s","9 m/s")
+          .replace("reviewRevision\":1","reviewRevision\":2")).status == 409, 60);
       LanClassroomTransport.Response learningSummary = call("/v1/classes/" + classId + "/learning/summary", "GET", "Owner " + owner, "");
       require(learningSummary.status == 200 && learningSummary.bodyText.indexOf("\"attemptCount\":1") >= 0, 50);
       String examsPath = "/v1/classes/" + classId + "/learning/exams";
@@ -214,6 +222,8 @@ public final class LanClassroomTransportHarness {
       LanClassroomTransport.Response feedback = call("/v1/classes/" + classId + "/assignment-submissions/me", "GET", "Bearer " + studentAccess, "");
       require(feedback.status == 200 && feedback.bodyText.indexOf("Revise force explanation") >= 0, 39);
       String revisedAnswers = firstAnswers.replace("first-draft", "correction-v2").replace("force answer v1", "force answer revised");
+      require(call("/v1/assignments/" + assignmentId + "/submissions", "POST", "Bearer " + studentAccess,
+        revisedAnswers.replace("correction-v2", "first-draft")).status == 409, 61);
       LanClassroomTransport.Response corrected = call("/v1/assignments/" + assignmentId + "/submissions", "POST", "Bearer " + studentAccess, revisedAnswers);
       require(corrected.status == 201 && corrected.bodyText.indexOf("\"version\":2") >= 0, 40);
       String correctionId = field(corrected.bodyText, "id");

@@ -99,6 +99,7 @@ async function main() {
     URL,
     AbortController,
     Uint8Array,
+    TextEncoder,
     setTimeout,
     clearTimeout
   });
@@ -122,7 +123,7 @@ async function main() {
     [
       "version", "configure", "status", "checkHealth", "login", "register", "reauthenticate", "restoreSession", "logout", "createClass",
       "listClasses", "getClass", "deleteClass", "createInvite", "parseInvitePayload", "discoverServices", "joinClassByInviteCode", "joinInvite", "updateDisplayName", "listRoster", "listGroups",
-      "createGroup", "updateMembership", "syncStatus", "syncLearning",
+      "createGroup", "updateMembership", "syncStatus", "syncLearning", "syncLearningHistory",
       "syncExamRecords", "syncVariantSets", "listVariantSets", "flushSyncQueue", "acknowledgeSyncConflict",
       "listAssignments", "createAssignment", "submitAssignment", "listOwnSubmissions", "listClassSubmissions", "listOwnClassSubmissions", "getClassLearningSummary",
       "listReviewCases", "decideReviewCase", "saveReportSnapshot", "listReportSnapshots", "buildClassroomAnalytics"
@@ -155,6 +156,7 @@ async function main() {
     URL,
     AbortController,
     Uint8Array,
+    TextEncoder,
     setTimeout,
     clearTimeout
   });
@@ -280,6 +282,62 @@ async function main() {
   assert.equal(JSON.parse(localStorage.getItem(queueKey))[0].id, "seed-0");
   localStorage.removeItem(queueKey);
   navigator.onLine = true;
+
+  // 05. Acknowledgements are scoped to class/profile, and only advance a
+  // batch after the whole receipt, including when the connection drops.
+  vm.runInContext(fs.readFileSync(path.join(project, "learning-engine.js"), "utf8"), context);
+  const engine = window.PHYSICS_LEARNING_ENGINE;
+  const history = engine.defaultState();
+  history.profiles[0].minorAgeBand = "14plus";
+  for (let n = 1; n <= 245; n++) {
+    history.attempts.push({ id: "a-" + n, profileId: history.activeProfileId, questionId: "q-" + n,
+      finalAnswer: n % 4 ? "5 m" : "物理".repeat(400), completedAt: "2026-01-01T01:00:00Z", topicKey: "kp:机械运动" });
+    history.examRecords.push({ id: "e-" + n, profileId: history.activeProfileId, score: 72, totalScore: 100 });
+  }
+  const received = new Set();
+  const batches = [];
+  let rejectSecond = true;
+  fetchHandler = async call => {
+    const body = bodyOf(call);
+    const rows = body.attempts || body.records;
+    assert(Buffer.byteLength(JSON.stringify(body)) <= 64 * 1024, "native LAN request limit");
+    assert(rows.length > 0 && rows.length <= 100);
+    if (rejectSecond && batches.length === 1) {
+      rejectSecond = false;
+      return jsonResponse(503, { code: "unavailable" });
+    }
+    batches.push(rows.length);
+    for (const row of rows) {
+      assert(!received.has(row.clientEntityId));
+      received.add(row.clientEntityId);
+    }
+    return jsonResponse(200, { accepted: rows.length, duplicates: 0, conflicts: [], profileId: USER_ID });
+  };
+  await assert.rejects(api.syncLearningHistory(CLASS_ID, history, []));
+  assert.notEqual(api.syncStatus().state, "synced");
+  assert(batches[0] < 100 && received.size === batches[0]);
+  await api.syncLearningHistory(CLASS_ID, history, []);
+  assert.equal(received.size, 490);
+  assert.deepEqual(batches.slice(-3), [100,100,45]);
+  const completedBatches = batches.length;
+  await api.syncLearningHistory(CLASS_ID, history, []);
+  assert.equal(batches.length, completedBatches, "confirmed records must not crowd out new work");
+  history.attempts.unshift({ ...history.attempts[0], id:"added-earlier" });
+  await api.syncLearningHistory(CLASS_ID, history, []);
+  assert.equal(received.size,491);
+  assert.equal(batches.at(-1),1);
+  assert.equal(api.syncStatus().state,"synced");
+  history.attempts.push({ ...history.attempts[0], id: "oversize", finalAnswer: "力".repeat(25000) });
+  history.attempts.push({ ...history.attempts[0], id: "after-oversize" });
+  history.examRecords.push({ ...history.examRecords[0], id: "exam-after-oversize" });
+  await assert.rejects(api.syncLearningHistory(CLASS_ID, history, []), /单条学习记录/);
+  assert.equal(received.size, 493, "one oversized item must not block the following attempt or exam");
+  assert.equal(history.attempts.at(-2).finalAnswer.length, 25000);
+  await assert.rejects(api.syncLearningHistory(CLASS_ID, history, []), /单条学习记录/);
+  assert.equal(received.size, 493);
+  assert.notEqual(api.syncStatus().state, "synced");
+  history.profiles[0].guardianConsentStatus = "withdrawn";
+  await assert.rejects(api.syncLearningHistory(CLASS_ID, history, []), /撤回/);
 
   const syncedVariantSet = {
     id: "variant-set-local-1",

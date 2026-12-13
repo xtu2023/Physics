@@ -20,6 +20,8 @@
   ]);
   const MAX_SYNC_QUEUE_ITEMS = 500;
   let lastConfirmedLearningSync = null;
+  let flushing = null;
+  let historyIncomplete = false;
 
   function settleNativeBridgeMessage(rawMessage) {
     let message = rawMessage;
@@ -1009,6 +1011,7 @@
     delete body.clientCreatedAt;
     return JSON.stringify({
       kind: String(input.kind || ""),
+      serverUrl: input.serverUrl, userId: input.userId,
       path: String(input.path || ""),
       method: String(input.method || "POST").toUpperCase(),
       body
@@ -1021,7 +1024,7 @@
     const sessionStatus = status();
     const authenticated = sessionStatus.authenticated || sessionStatus.ownerAuthenticated;
     const offline = typeof navigator !== "undefined" && navigator.onLine === false;
-    const confirmed = lastConfirmedLearningSync?.serverUrl === sessionStatus.serverUrl
+    const confirmed = !historyIncomplete && lastConfirmedLearningSync?.serverUrl === sessionStatus.serverUrl
       && lastConfirmedLearningSync?.userId === sessionStatus.user?.id;
     let state = confirmed && authenticated && !offline ? "synced" : "offline-local";
     let label = confirmed && authenticated && !offline ? "已同步" : "本机已保存";
@@ -1064,7 +1067,10 @@
       method: String(input.method || "POST").toUpperCase(),
       body: input.body && typeof input.body === "object" ? input.body : {},
       baseRevision: Number.isInteger(input.baseRevision) && input.baseRevision >= 0 ? input.baseRevision : 0,
-      idempotencyKey: randomIdempotencyKey(),
+      idempotencyKey: input.idempotencyKey || randomIdempotencyKey(),
+      serverUrl: input.serverUrl || status().serverUrl,
+      userId: input.userId || status().user?.id || "",
+      ...(input.submissionBase ? { submissionBase: input.submissionBase } : {}),
       createdAt: new Date().toISOString(),
       attempts: 0,
       lastError: ""
@@ -1083,8 +1089,8 @@
     if (!event || !["learning-attempts", "learning-exams"].includes(event.kind)) return result;
     const expected = event.kind === "learning-exams"
       ? event.body?.records?.length || 0 : event.body?.attempts?.length || 0;
-    const accepted = Number(result?.accepted);
-    const duplicates = Number(result?.duplicates);
+    const accepted = result?.accepted;
+    const duplicates = result?.duplicates;
     if (typeof result?.profileId !== "string" || !result.profileId
       || !Number.isSafeInteger(accepted) || accepted < 0
       || !Number.isSafeInteger(duplicates) || duplicates < 0
@@ -1095,9 +1101,26 @@
       });
     }
     const current = status();
+    if ((event.userId && event.userId !== current.user?.id)
+      || (event.serverUrl && event.serverUrl !== current.serverUrl)) {
+      throw new ClassroomError("同步身份已变化，请重新进入班级。");
+    }
+    const confirmedAt = new Date().toISOString();
+    const rows = event.body.attempts || event.body.records || [];
+    if (rows.length && event.body.profile?.clientEntityId) {
+      const key = receiptKey(current, event.path, event.body.profile.clientEntityId);
+      const { sent } = readReceipts(key);
+      for (const record of rows) {
+        // A replayed pre-upgrade event may still have the lossy topic code.
+        if (!record.knowledgePointIds?.some(topic => /^kp:-+$/.test(topic))) {
+          sent.set(record.clientEntityId, record.reviewRevision || 0);
+        }
+      }
+      try { syncStorage().setItem(key, JSON.stringify({ confirmedAt, records: [...sent] })); }
+      catch { throw new ClassroomError("服务端已接收，本机未能保存同步进度。请释放空间后重试。", { code: "storage_unavailable" }); }
+    }
     lastConfirmedLearningSync = {
-      serverUrl: current.serverUrl, userId: current.user?.id,
-      confirmedAt: new Date().toISOString()
+      serverUrl: current.serverUrl, userId: current.user?.id, confirmedAt
     };
     return result;
   }
@@ -1123,17 +1146,26 @@
     return syncStatus();
   }
 
-  async function flushSyncQueue() {
+  function flushSyncQueue() {
+    if (!flushing) flushing = flushPendingEvents().finally(() => { flushing = null; });
+    return flushing;
+  }
+
+  async function flushPendingEvents() {
     if (typeof navigator !== "undefined" && navigator.onLine === false) return syncStatus();
     if (!status().authenticated && !status().ownerAuthenticated) return syncStatus();
     const queue = readSyncList(SYNC_QUEUE_KEY);
     let accepted = 0;
     for (const event of queue) {
+      const current = status();
+      if ((event.userId && event.userId !== current.user?.id)
+        || (event.serverUrl && event.serverUrl !== current.serverUrl)) continue;
       try {
         const receipt = await requestJson(event.path, {
           method: event.method,
           body: event.body
         }, true, event.idempotencyKey);
+        if (event.kind === "assignment-submission") verifySubmissionReceipt(event, receipt);
         verifyLearningSyncReceipt(event, receipt);
         removeQueuedEvent(event.id);
         accepted += 1;
@@ -1169,11 +1201,102 @@
     return body;
   }
 
+  function receiptKey(session, path, profileId) {
+    return "physics-learning-receipts-v2:" + JSON.stringify([session.serverUrl, session.user?.id, path, profileId]);
+  }
+
+  function readReceipts(key) {
+    try {
+      const saved = JSON.parse(syncStorage().getItem(key) || "{}");
+      return { sent: new Map(saved.records), confirmedAt: saved.confirmedAt || "" };
+    } catch { return { sent: new Map(), confirmedAt: "" }; } // Replay using the original record IDs.
+  }
+
+  function* historyBatches(page, field, rows) {
+    if (!rows.length) return;
+    // Both native transports bound the entire UTF-8 request, including the event envelope.
+    const encoder = new TextEncoder();
+    const size = value => encoder.encode(JSON.stringify(value)).byteLength;
+    const empty = () => syncBody({ ...page, [field]: [] });
+    const limit = 64 * 1024;
+    let batch = empty();
+    let bytes = size(batch);
+    for (const row of rows) {
+      const rowBytes = size(row);
+      if (batch[field].length && bytes + rowBytes + 1 > limit) {
+        yield batch;
+        batch = empty();
+        bytes = size(batch);
+      }
+      if (bytes + rowBytes > limit) {
+        // Leave this item unacknowledged. Other rows can still be delivered in full.
+        yield null;
+        continue;
+      }
+      bytes += rowBytes + (batch[field].length ? 1 : 0);
+      batch[field].push(row);
+    }
+    if (batch[field].length) yield batch;
+  }
+
+  async function syncLearningHistory(classId, state, questions = []) {
+    const id = uuid(classId, "班级编号");
+    const engine = window.PHYSICS_LEARNING_ENGINE;
+    const session = status();
+    const profileId = state.activeProfileId;
+    const lan = /^http:\/\//i.test(session.serverUrl);
+    const pageSize = 100;
+    historyIncomplete = true;
+    const first = engine.buildLearningSyncPayload(state, questions, profileId, { offset: 0, limit: pageSize, lan });
+    if (!session.authenticated || isOffline()) return { queued: true, ...syncStatus() };
+    const identity = first.profile.clientEntityId;
+    if (flushing || readSyncList(SYNC_QUEUE_KEY).length) await flushSyncQueue();
+    let confirmed = 0;
+    let oversized = 0;
+    let confirmedAt = "";
+    function checkSession() {
+      const current = status();
+      if (!current.authenticated || current.user?.id !== session.user?.id || current.serverUrl !== session.serverUrl
+        || profileId !== state.activeProfileId) throw new ClassroomError("同步身份已变化，请重新进入班级。");
+    }
+    for (const field of ["attempts", "records"]) {
+      const exams = field === "records";
+      const path = "/v1/classes/" + id + "/learning/" + (exams ? "exams" : "sync");
+      const receipts = readReceipts(receiptKey(session, path, identity));
+      if (receipts.confirmedAt > confirmedAt) confirmedAt = receipts.confirmedAt;
+      for (let offset = 0; ; offset += pageSize) {
+        checkSession();
+        const options = { offset, limit: pageSize, lan };
+        const batch = exams ? engine.buildExamSyncPayload(state, profileId, options)
+          : offset ? engine.buildLearningSyncPayload(state, questions, profileId, options) : first;
+        const rows = batch[field];
+        const pending = rows.filter(row => receipts.sent.get(row.clientEntityId) !== (row.reviewRevision || 0));
+        for (const body of historyBatches(batch, field, pending)) {
+          if (!body) { oversized++; continue; }
+          checkSession();
+          const result = exams ? await syncExamRecords(id, body) : await syncLearning(id, body);
+          if (result.queued) return result; // Retain the unsent tail in the original local history.
+          confirmedAt = lastConfirmedLearningSync.confirmedAt;
+        }
+        confirmed += rows.length;
+        if (rows.length < pageSize) break;
+      }
+    }
+    if (oversized) {
+      throw new ClassroomError("有 " + oversized + " 条记录超过单条学习记录同步容量，原文保留在本机，其余记录已确认。",
+        { code: "sync_record_too_large" });
+    }
+    historyIncomplete = false;
+    lastConfirmedLearningSync = confirmed && confirmedAt
+      ? { serverUrl: session.serverUrl, userId: session.user?.id, confirmedAt } : null;
+    return { queued: false, ...syncStatus(), confirmed };
+  }
+
   async function syncLearning(classId, input = {}) {
     const id = uuid(classId, "班级编号");
     const body = syncBody(input);
     const event = {
-      kind: "learning-attempts",
+      kind: "learning-attempts", serverUrl: status().serverUrl, userId: status().user?.id,
       path: `/v1/classes/${encodeURIComponent(id)}/learning/sync`,
       method: "POST",
       body,
@@ -1204,7 +1327,7 @@
     const id = uuid(classId, "班级编号");
     const body = syncBody(input);
     const event = {
-      kind: "learning-exams",
+      kind: "learning-exams", serverUrl: status().serverUrl, userId: status().user?.id,
       path: `/v1/classes/${encodeURIComponent(id)}/learning/exams`,
       method: "POST",
       body,
@@ -1363,6 +1486,22 @@
     }
   }
 
+  function verifySubmissionReceipt(event, receipt) {
+    const base = event.submissionBase;
+    const actual = new Map((Array.isArray(receipt?.answers) ? receipt.answers : []).map(row => [row.questionId, row]));
+    const sameAnswers = event.body.answers.every(row => {
+      const received = actual.get(row.questionId);
+      return received?.response === row.response && (received.steps || "") === row.steps;
+    });
+    if (receipt?.clientEntityId !== event.body.clientEntityId || !receipt.id
+      || receipt.assignmentId !== event.path.split("/")[3] || !sameAnswers
+      || (base && (receipt.version !== base.version + 1
+        || (receipt.previousSubmissionId || null) !== base.id))) {
+      throw new ClassroomError("回执与本次提交版本或答案不匹配，草稿已保留，请刷新核对。", { code: "submission_unconfirmed" });
+    }
+    return receipt;
+  }
+
   async function submitAssignment(assignmentId, input = {}) {
     const id = uuid(assignmentId, "方案编号");
     if (!Array.isArray(input.answers) || !input.answers.length || input.answers.some((answer) =>
@@ -1381,6 +1520,8 @@
     };
     const event = {
       kind: "assignment-submission",
+      submissionBase: input.submissionBase,
+      idempotencyKey: input.idempotencyKey || randomIdempotencyKey(),
       path: `/v1/assignments/${encodeURIComponent(id)}/submissions`,
       method: "POST",
       body,
@@ -1391,7 +1532,8 @@
       return Object.freeze({ queued: true, ...syncStatus() });
     }
     try {
-      const result = await requestJson(event.path, { method: event.method, body: event.body });
+      const result = verifySubmissionReceipt(event,
+        await requestJson(event.path, { method: event.method, body: event.body }, true, event.idempotencyKey));
       return Object.freeze({ ...result, queued: false, ...syncStatus() });
     } catch (error) {
       if (error?.code === "network_error" || error?.code === "request_timeout") {
@@ -2091,7 +2233,7 @@
   }
 
   window.PhysicsStudioClassroom = Object.freeze({
-    version: "4.3.1",
+    version: "4.3.2",
     configure,
     status,
     checkHealth,
@@ -2116,6 +2258,7 @@
     updateMembership,
     syncStatus,
     syncLearning,
+    syncLearningHistory,
     syncExamRecords,
     syncVariantSets,
     listVariantSets,

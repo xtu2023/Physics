@@ -1,11 +1,20 @@
 # 费曼物理
-当前三端开发候选版本：v4.3.1。Android 学生端、Android 教师端与 Windows 共享题库、学习引擎、备份格式和班级协议；软件不要求激活码。
+三端当前开发候选版本为 v4.3.2。Android 学生端、Android 教师端与 Windows 共享题库、学习引擎、备份格式和班级协议；软件不要求激活码。
 
 一个可安装、离线优先且支持真实联机班级的初高中物理学习应用。v4.0.0 不改变既有题目 ID，并以向后兼容的 state v10 承接 v3.4.1 的 state v9 与 `.pslab` 数据。旧单体 Android 包 `com.physicsstudio.studyroom` 不会被新包覆盖；旧数据须先从旧应用导出 `.pslab`，再按身份导入学生端或教师端。班级创建、加入、成员列表、作业下发、邀请码轮换和删除均以班级服务确认结果为准，不用本机假状态冒充联网成功。
 
 项目继续保留 Windows 版；Android 两个独立包分别使用 `com.physicsstudio.student` 和 `com.physicsstudio.teacher`，可安装在同一设备上。
 
-## v4.3.1 学习证据与班级同步候选
+## [v4.3.2 判题、复测与班级同步](https://github.com/xtu2023/Physics/releases/tag/v4.3.2-rc1)
+
+- [Android 学生端 APK](https://github.com/xtu2023/Physics/releases/download/v4.3.2-rc1/Feynman-Physics-Student-Android-v4.3.2.apk) · [Android 教师端 APK](https://github.com/xtu2023/Physics/releases/download/v4.3.2-rc1/Feynman-Physics-Teacher-Android-v4.3.2.apk)
+- [Windows 安装程序](https://github.com/xtu2023/Physics/releases/download/v4.3.2-rc1/Feynman-Physics-Windows-Installer-v4.3.2.exe) · [SHA-256](https://github.com/xtu2023/Physics/releases/download/v4.3.2-rc1/SHA256SUMS-v4.3.2-rc1.txt)
+
+判题检查否定、方向、单位和多问完整性。到期复测默认隐藏提示，订正保留首答和历史版本。教师可恢复发布与批改草稿，复核队列读取失败时暂停相关统计。学习记录按批次确认并续传，中文知识点采用可区分的编码。题目 ID、数据格式与原版保持一致。
+
+题库、作答和备份可离线使用。内置班级服务需要同一局域网。Android 沿用项目本地签名，Windows 安装程序未签名。
+
+## 历史版本 v4.3.1 学习证据与班级同步候选
 
 - [Android 学生端 APK](https://github.com/xtu2023/Physics/releases/download/v4.3.1-rc1/Feynman-Physics-Student-Android-v4.3.1.apk) · [Android 教师端 APK](https://github.com/xtu2023/Physics/releases/download/v4.3.1-rc1/Feynman-Physics-Teacher-Android-v4.3.1.apk)
 - [Windows 安装程序](https://github.com/xtu2023/Physics/releases/download/v4.3.1-rc1/Feynman-Physics-Windows-Installer-v4.3.1.exe) · [Windows 发布 ZIP](https://github.com/xtu2023/Physics/releases/download/v4.3.1-rc1/Feynman-Physics-Windows-v4.3.1.zip) · [SHA-256](https://github.com/xtu2023/Physics/releases/download/v4.3.1-rc1/SHA256SUMS-v4.3.1-rc1.txt)
@@ -64,7 +73,7 @@ v4.3.0 历史文档：[发布说明](docs/release-v4.3.0-rc1.md) · [测试结�
 
 ## Android 版
 
-1. Android 学生端安装文件位于 `发布\Android\费曼物理学生端-Android-v4.3.1.apk`；教师端安装文件位于同目录的 `费曼物理教师端-Android-v4.3.1.apk`。
+1. Android 学生端安装文件位于 `发布\Android\费曼物理学生端-Android-v4.3.2.apk`；教师端安装文件位于同目录的 `费曼物理教师端-Android-v4.3.2.apk`。
 2. 支持 Android 6.0 及以上手机和平板，可离线打开题库并保存学习数据。
 3. Android 版可调用摄像头拍题、识别二维码、选择多张图片与文档；经设备授权后可调用麦克风和可用的运动、光照、磁场传感器。
 4. Android 与 Windows 的本地数据库相互独立；完整 `.pslab` 备份可迁移题目、学习档案、附件与视频，轻量 JSON 用于仅迁移结构化内容。

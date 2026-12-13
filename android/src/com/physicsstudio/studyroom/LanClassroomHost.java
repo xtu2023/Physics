@@ -675,10 +675,6 @@ final class LanClassroomHost implements Closeable {
                 throw new ClientError(403, "resource_forbidden", "作业未下发给该学生。");
             }
             String clientEntityId = requiredText(valueText(body.get("clientEntityId")), "提交编号", 160);
-            for (SubmissionRecord existing : state.submissions) {
-                if (assignmentId.equals(existing.assignmentId) && student.id.equals(existing.studentId)
-                    && clientEntityId.equals(existing.clientEntityId)) return submissionJson(existing);
-            }
             Object rawAnswers = body.get("answers");
             if (!(rawAnswers instanceof List<?>)) throw validation("必须提交真实逐题作答。");
             List<?> answers = (List<?>)rawAnswers;
@@ -703,8 +699,14 @@ final class LanClassroomHost implements Closeable {
             }
             SubmissionRecord latest = null;
             for (SubmissionRecord existing : state.submissions) {
-                if (assignmentId.equals(existing.assignmentId) && student.id.equals(existing.studentId)
-                    && (latest == null || existing.version > latest.version)) latest = existing;
+                if (!assignmentId.equals(existing.assignmentId) || !student.id.equals(existing.studentId)) continue;
+                if (clientEntityId.equals(existing.clientEntityId)) {
+                    if (!existing.answersJson.equals(Json.stringify(canonicalAnswers))) {
+                        throw new ClientError(409, "submission_id_conflict", "订正作答需要新提交编号。");
+                    }
+                    return submissionJson(existing);
+                }
+                if (latest == null || existing.version > latest.version) latest = existing;
             }
             if (latest != null && !"returned".equals(latest.status)) {
                 throw new ClientError(409, "submission_already_active", "教师退回后才能提交订正版本。");
@@ -914,6 +916,29 @@ final class LanClassroomHost implements Closeable {
         }
     }
 
+    // Keep immutable answers intact while accepting newer grading and v4.3.1 topic migrations.
+    private static boolean canUpdateAttempt(LearningRecord saved, Map<?,?> incoming) throws ClientError {
+        Map<?,?> old = (Map<?,?>)Json.parse(saved.payloadJson);
+        Map<?,?> next = new LinkedHashMap<Object,Object>(incoming);
+        Object before = old.get("reviewRevision"), after = next.get("reviewRevision");
+        int previous = before instanceof Number ? ((Number)before).intValue() : 0;
+        int revision = after instanceof Number ? ((Number)after).intValue() : 0;
+        if (revision < previous) return false;
+        if (revision > previous) {
+            for (String field : new String[]{"reviewRevision","score","gradingStatus","verificationIssues","teacherReviewStatus"}) {
+                old.remove(field);
+                next.remove(field);
+            }
+        }
+        Object a = old.get("knowledgePointIds"), b = next.get("knowledgePointIds");
+        if (a instanceof List<?> && b instanceof List<?> && ((List<?>)a).size() == 1 && ((List<?>)b).size() == 1
+            && valueText(((List<?>)b).get(0)).startsWith("kp.u.") && !valueText(((List<?>)a).get(0)).startsWith("kp.u.")) {
+            old.remove("knowledgePointIds");
+            next.remove("knowledgePointIds");
+        }
+        return old.equals(next);
+    }
+
     private Map<String, Object> acceptLearningSync(String classId, String authorization,
         Map<String, Object> body, boolean exams) throws ClientError, IOException {
         synchronized (gate) {
@@ -930,7 +955,8 @@ final class LanClassroomHost implements Closeable {
             if (!(rawRecords instanceof List<?>) || ((List<?>)rawRecords).size() > 100) {
                 throw validation("学习记录列表无效。");
             }
-            List<LearningRecord> additions = new ArrayList<LearningRecord>();
+            List<LearningRecord> staged = new ArrayList<LearningRecord>(state.learningRecords);
+            int accepted = 0;
             int duplicates = 0;
             for (Object raw : (List<?>)rawRecords) {
                 if (!(raw instanceof Map<?,?>)) throw validation("学习记录无效。");
@@ -944,19 +970,15 @@ final class LanClassroomHost implements Closeable {
                 String payload = Json.stringify(item);
                 String hash = sha256(payload);
                 LearningRecord previous = null;
-                for (LearningRecord saved : state.learningRecords) {
+                for (LearningRecord saved : staged) {
                     if (classroom.id.equals(saved.classId) && student.id.equals(saved.studentId)
                         && kind.equals(saved.kind) && id.equals(saved.clientEntityId)) { previous = saved; break; }
                 }
-                if (previous == null) for (LearningRecord saved : additions) {
-                    if (kind.equals(saved.kind) && id.equals(saved.clientEntityId)) { previous = saved; break; }
-                }
                 if (previous != null) {
-                    if (!hash.equals(previous.payloadHash)) {
+                    if (hash.equals(previous.payloadHash)) { duplicates++; continue; }
+                    if (exams || !profileId.equals(previous.profileClientEntityId) || !canUpdateAttempt(previous, item)) {
                         throw new ClientError(409, "sync_conflict", "相同学习记录编号对应不同内容。");
                     }
-                    duplicates++;
-                    continue;
                 }
                 LearningRecord next = new LearningRecord();
                 next.classId = classroom.id;
@@ -969,20 +991,25 @@ final class LanClassroomHost implements Closeable {
                 next.completedAt = exams ? valueText(item.get("occurredOn")) : valueText(item.get("completedAt"));
                 next.payloadHash = hash;
                 next.payloadJson = payload;
-                additions.add(next);
+                if (previous == null) staged.add(next);
+                else staged.set(staged.indexOf(previous), next);
+                accepted++;
             }
-            if (state.learningRecords.size() + additions.size() > MAX_COLLECTION_ITEMS) {
+            if (staged.size() > MAX_COLLECTION_ITEMS) {
                 throw new ClientError(507, "storage_limit", "同网班级学习记录已达到本机容量上限，请先导出备份并迁移服务。");
             }
-            state.learningRecords.addAll(additions);
-            try { if (!additions.isEmpty()) saveLocked(); }
-            catch (IOException error) {
-                state.learningRecords.removeAll(additions);
-                throw error;
+            if (accepted > 0) {
+                List<LearningRecord> original = state.learningRecords;
+                state.learningRecords = staged;
+                try { saveLocked(); }
+                catch (IOException error) {
+                    state.learningRecords = original;
+                    throw error;
+                }
             }
             Map<String, Object> result = object();
             result.put("profileId", student.id);
-            result.put("accepted", Integer.valueOf(additions.size()));
+            result.put("accepted", Integer.valueOf(accepted));
             result.put("duplicates", Integer.valueOf(duplicates));
             result.put("conflicts", new ArrayList<Object>());
             result.put("lastAcceptedAt", iso(System.currentTimeMillis()));
@@ -1683,7 +1710,7 @@ final class LanClassroomHost implements Closeable {
         final List<GroupRecord> groups = new ArrayList<GroupRecord>();
         final List<AssignmentRecord> assignments = new ArrayList<AssignmentRecord>();
         final List<SubmissionRecord> submissions = new ArrayList<SubmissionRecord>();
-        final List<LearningRecord> learningRecords = new ArrayList<LearningRecord>();
+        List<LearningRecord> learningRecords = new ArrayList<LearningRecord>();
     }
     private static final class ClassRecord { String id,ownerUserId,ownerCapabilityHash,name,grade,subject,schoolLabel,status; int revision; long createdAt,updatedAt; }
     private static final class InviteRecord { String id,classId,codeHash; long expiresAt; int maxUses,useCount; boolean active; }

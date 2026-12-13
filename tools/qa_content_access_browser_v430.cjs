@@ -14,6 +14,40 @@ async function openQuestion(page, questionId) {
   await page.evaluate((id) => document.dispatchEvent(new CustomEvent("physics-studio-start-learning", { detail: { questionId: id } })), questionId);
   await page.locator("#labFinalAnswer").waitFor();
 }
+async function checkDelayedReview(browser) {
+  const context = await browser.newContext({ viewport: { width: 360, height: 800 } });
+  const page = await context.newPage();
+  const id = "cs-original-1500-h1-0001";
+  await page.addInitScript(() => {
+    globalThis.PHYSICS_STUDIO_APP_EDITION = "student";
+    localStorage.setItem("physics-experience-v2", JSON.stringify({ version: 2, onboarded: true, role: "student",
+      displayName: "复习测试", grade: "高一", textbook: "人教版", goal: "日常巩固", events: [], activeDates: [] }));
+  });
+  try {
+    await context.setOffline(true);
+    for (const [index, hours] of [0, 73].entries()) {
+      await page.clock.setFixedTime(new Date(Date.UTC(2026, 10, 10, 2 + hours)));
+      await page.goto(url); await ready(page); await openQuestion(page, id);
+      assert.equal(await page.locator(".hint-ladder .revealed").count(), 0);
+      await page.locator("#labFinalAnswer").fill("4 m/s");
+      await page.locator('[data-lab-action="grade-answer"]').click();
+      await page.locator(".grading-result").first().waitFor();
+      await page.locator("#labSelfExplanation").fill("匀变速直线运动，速度等于初速度加上加速度与时间的乘积。");
+      await page.locator('[data-lab-action="complete-attempt"]').click();
+      await page.waitForFunction(n => PHYSICS_LEARNING_ENGINE.loadState().attempts.length === n, index+1);
+    }
+    const evidence = await page.evaluate(id => {
+      const engine = PHYSICS_LEARNING_ENGINE;
+      return engine.questionMasteryEvidence(engine.loadState(), id);
+    }, id);
+    assert.equal(evidence.latest.hintLevel, 0);
+    assert.equal(evidence.independentDates, 2);
+    assert.equal(evidence.code, "proficient", "retention alone cannot substitute for transfer");
+    await page.reload(); await ready(page); await openQuestion(page,id);
+    assert.match(await page.locator(".practice-evidence-note").innerText(), /不计为独立/);
+  } finally { await context.close(); }
+}
+
 async function checkStudent(browser) {
   const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
   const page = await context.newPage();
@@ -128,6 +162,7 @@ async function checkTeacher(browser) {
 (async () => {
   const browser = await launchBrowser({ headless: true, args: ["--allow-file-access-from-files"] });
   try {
+    await checkDelayedReview(browser);
     await checkStudent(browser);
     await checkTeacher(browser);
     console.log(JSON.stringify({ status: "passed", offlineDraftResume: true, inquiryPredictionToExplanation: true,

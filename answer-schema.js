@@ -6,7 +6,7 @@
   // deliberately sent to manual review instead of being guessed from prose.
   const units = Object.freeze({
     "kg/m³": "density", "g/cm³": "density", "m/s²": "acceleration",
-    "km/h": "speed", "m/s": "speed", "cm²": "area", "mm²": "area",
+    "km/h": "speed", "m/s": "speed", "cm/s": "speed", "cm²": "area", "mm²": "area",
     "m²": "area", "cm³": "volume", "m³": "volume", "kPa": "pressure",
     "kJ": "energy", "kW": "power", "mA": "current", "cm": "length",
     "mm": "length", "km": "length", "kg": "mass", "min": "time",
@@ -35,6 +35,7 @@
   function normalizeScientificText(text) {
     const superscript = { "⁻": "-", "⁺": "+", "⁰": "0", "¹": "1", "²": "2", "³": "3", "⁴": "4", "⁵": "5", "⁶": "6", "⁷": "7", "⁸": "8", "⁹": "9" };
     return String(text || "")
+      .replace(/(cm|m)\s*[·⋅]\s*s(?:⁻¹|\^[-−]1)(?![0-9⁰¹²³⁴⁵⁶⁷⁸⁹])/gu, "$1/s")
       .replace(/10([⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]+)/g, (_, exponent) => `10^${[...exponent].map((char) => superscript[char]).join("")}`)
       .replace(/[−－]/g, "-")
       .replace(/[×·]\s*10\s*\^?\s*([+-]?\d+)/g, "e$1")
@@ -105,7 +106,13 @@
     return { answerSchema: null, autoScorable: false, answerSchemaReviewStatus: reason };
   }
 
+  function needsExplanation(question) {
+    return !/选择/.test(question.questionType || "")
+      && /并(?:简要)?(?:解释|说明|论证|分析)|解释原因|说明理由|为什么/.test(question.content || "");
+  }
+
   function forQuestion(question) {
+    if (needsExplanation(question)) return manual("题目包含解释或论证，数值不能代表完整作答");
     if (question.autoScorable === false) return manual("题目要求人工复核");
     if (question.answerSchema) return validSchema(question.answerSchema)
       ? { answerSchema: question.answerSchema, autoScorable: true, answerSchemaReviewStatus: "规则校验通过，待教师抽检" }
@@ -153,7 +160,7 @@
       const explicit = text.match(/^(?:选\s*|答案[：:为]?\s*)([A-D](?:[、,/和][A-D])*)(?:[。.]|$)/);
       const plain = /^[A-D](?:[、,/和]?[A-D])*$/.test(text) ? text : null;
       const selected = explicit?.[1] || plain;
-      if (!selected) return response;
+      if (!selected || (text !== String(question.answer || "").trim() && explicit && explicit[0] !== text)) return response;
       return { parts: [{ id: schema.parts[0].id, optionIds: [...new Set(selected.match(/[A-D]/g))] }] };
     }
     if (!schema.parts.every((part) => part.kind === "quantity")) return response;
@@ -161,6 +168,37 @@
     const values = quantities(text);
     if (values.length !== schema.parts.length) return response;
     const mentions = directionMatches(normalizedText);
+    // Never infer a positive assertion by extracting numbers out of arbitrary prose.
+    // A stored reference may include descriptive labels. Other free text must
+    // account for each whole unit, direction and symbol, or go to review.
+    if (text !== String(question.answer || "").trim()) {
+      if (/不|非|否|无|未|反向|相反|≠|[<>≤≥?？]/u.test(normalizedText)) return response;
+      const labels = {
+        speed: "速度|末速度|初速度|速率|v", acceleration: "加速度|a",
+        length: "距离|位移|路程|长度|高度|s|x|h|l", time: "时间|t", mass: "质量|m",
+        force: "力|合力|重力|F|G", energy: "能量|做功|功|热量|E|W|Q", power: "功率|P",
+        current: "电流|I", voltage: "电压|U", resistance: "电阻|R", pressure: "压强|p"
+      };
+      for (const [i, value] of values.entries()) {
+        const part = schema.parts[i];
+        const left = i ? values[i-1].end : 0;
+        let prefix = normalizedText.slice(left, value.start).trim();
+        if (i && schema.parts[i-1].directionRequired) {
+          const prev = mentions.filter(m => m.start >= left && m.end <= value.start);
+          if (prev.length !== 1) return response;
+          prefix = prefix.replace(prev[0].label, "");
+        }
+        prefix = prefix.replace(/^[\s，,。；;、]+/u, "").trim();
+        if (prefix && !new RegExp("^(?:答案|结果|" + (labels[part.quantity] || "数值") + ")\\s*(?:为|是|=|＝|约为|：|:)?$").test(prefix)) return response;
+      }
+      let suffix = normalizedText.slice(values.at(-1).end);
+      if (schema.parts.at(-1).directionRequired) {
+        const last = mentions.filter(m => m.start >= values.at(-1).end);
+        if (last.length !== 1) return response;
+        suffix = suffix.replace(last[0].label, "");
+      }
+      if (!/^[\s，,。；;.]*$/u.test(suffix)) return response;
+    }
     return { parts: schema.parts.map((part, index) => ({
       id: part.id, value: values[index].value, unit: values[index].unit,
       ...(part.directionRequired ? (() => {
@@ -172,5 +210,5 @@
     })) };
   }
 
-  window.PHYSICS_ANSWER_SCHEMA = Object.freeze({ forQuestion, normalizeResponse, validSchema });
+  window.PHYSICS_ANSWER_SCHEMA = Object.freeze({ forQuestion, normalizeResponse, validSchema, needsExplanation });
 })();

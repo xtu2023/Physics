@@ -1,7 +1,7 @@
 {
   "name": "physics-study-room-qa",
   "private": true,
-  "version": "4.3.1",
+  "version": "4.3.2",
   "description": "Feynman Physics front-end QA and release entry points",
   "scripts": {
     "qa:node": "node tools/qa_node.cjs",

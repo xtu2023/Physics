@@ -21,6 +21,40 @@ const all = [context.PHYSICS_CURRICULUM_BANK, context.PHYSICS_MOCK_EXAM_BANK,
   context.PHYSICS_ORIGINAL_PRACTICE_BANK, context.PHYSICS_TARGETED_PRACTICE_BANK].flatMap((bank) => bank.questions);
 assert.equal(all.length, 1897);
 assert.equal(new Set(all.map((q) => q.id)).size, 1897);
+// 01. Exercise the structured grader used by installed questions, including free text.
+const speed = all.find(q => q.id === "cs-original-1500-h1-0001");
+for (const text of ["末速度不是 4 m/s", "4 m/s，沿初速度反方向", "4 m/s，向左", "4 m/s 或更高", "4 m/s·kg", "4 m/s？"]) {
+  assert.equal(engine.gradeFinalAnswer(speed, text).status, "review-required", text);
+}
+for (const text of ["4 m/s", "14.4 km/h", "4 m·s⁻¹", "400 cm/s", "末速度为 4 m/s。"]) {
+  assert.equal(engine.gradeFinalAnswer(speed, text).status, "correct", text);
+}
+for (const q of all.filter(q => q.autoScorable)) {
+  assert.equal(engine.gradeFinalAnswer(q, q.answer).status, "correct", q.id);
+  const part = q.answerSchema.parts[0];
+  if (part.kind !== "quantity" || q.answerSchema.parts.length !== 1) continue;
+  const bare = part.expected.value + " " + part.expected.unit;
+  assert.notEqual(engine.gradeFinalAnswer(q, "不是 " + bare).status, "correct", q.id);
+}
+for (const n of [36,37,38,39,40]) {
+  const q = all.find(q => q.id === "cs-targeted-h3-0" + n + "-far");
+  assert.equal(engine.gradeFinalAnswer(q, q.answer.match(/[0-9.]+ A/)[0]).status, "review-required");
+}
+
+// 06. Distinct source keys must stay distinct on the wire, independent of ordering.
+const kpState = engine.defaultState();
+kpState.profiles[0].minorAgeBand = "14plus";
+const keys = [...new Set(all.map(q => q.knowledgePointId).filter(Boolean))];
+const wireKey = topicKey => {
+  kpState.attempts = [{ id:"test", questionId:"q", profileId:kpState.activeProfileId, topicKey }];
+  return engine.buildLearningSyncPayload(kpState).attempts[0].knowledgePointIds[0];
+};
+assert.equal(new Set(keys.map(wireKey)).size, keys.length);
+assert.equal(wireKey("kp-motion"), "kp-motion");
+assert.notEqual(wireKey("kp:机械运动"), wireKey("kp:串联电路"));
+assert.equal(wireKey("kp:机械运动"), wireKey("kp:机械运动"));
+for (const key of keys) assert.match(wireKey(key), /^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/);
+
 const targeted = context.PHYSICS_TARGETED_PRACTICE_BANK;
 for (const parts of [2, 3, 4, 5, 6, 10, 1000]) {
   const q = targeted.densityCutPayload(parts);

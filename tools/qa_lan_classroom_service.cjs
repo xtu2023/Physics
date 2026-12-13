@@ -180,7 +180,7 @@ async function main() {
       profile: { clientEntityId: "profile-lan-a", displayName: "学生甲", grade: "高一", curriculumVersion: "4.3.0" },
       attempts: [{
         clientEntityId: "attempt-lan-a-1", questionId: "q-motion", gradingStatus: "incorrect",
-        completedAt: "2026-11-20T10:00:00.000Z", finalAnswer: "2 m/s", knowledgePointIds: ["kp-motion"]
+        completedAt: "2026-11-20T10:00:00.000Z", finalAnswer: "2 m/s", knowledgePointIds: ["kp:----"]
       }]
     };
     const learningPath = `/v1/classes/${createdA.body.class.id}/learning/sync`;
@@ -193,6 +193,16 @@ async function main() {
       authorization: `Bearer ${joinedAgain.body.accessToken}`, body: learningBody
     });
     assert.equal(repeatedLearning.body.duplicates, 1, "retries must not duplicate evidence");
+    const revised = { ...learningBody.attempts[0], knowledgePointIds: ["kp.u.006b0070003a673a68b08fd052a8"] };
+    const sendAttempt = row => request(base, "POST", learningPath, {
+      authorization: "Bearer " + joinedAgain.body.accessToken, body: { profile: learningBody.profile, attempts: [row] }
+    });
+    assert.equal((await sendAttempt(revised)).body.accepted, 1, "migrate legacy knowledge key in place");
+    const graded = { ...revised, gradingStatus: "correct", score: 100, reviewRevision: 1 };
+    assert.equal((await sendAttempt(graded)).body.accepted, 1);
+    assert.equal((await sendAttempt(graded)).body.duplicates, 1);
+    assert.equal((await sendAttempt(revised)).status, 409, "stale grade cannot replace a newer grade");
+    assert.equal((await sendAttempt({ ...graded, reviewRevision: 2, finalAnswer: "9 m/s" })).status, 409);
     const learningSummaryPath = `/v1/classes/${createdA.body.class.id}/learning/summary`;
     const learningSummary = await request(base, "GET", learningSummaryPath, { authorization: ownerA });
     assert.equal(learningSummary.body.items[0].attemptCount, 1);
@@ -307,6 +317,12 @@ async function main() {
     });
     assert.equal(returned.status, 200);
     assert.equal(returned.body.status, "returned");
+    const reused = await request(base, "POST", `/v1/assignments/${assignment.body.id}/submissions`, {
+      authorization: "Bearer " + joinedAgain.body.accessToken,
+      body: { clientEntityId: "qa-assignment-complete",
+        answers: assignmentSubmission.body.answers.map(row => ({ ...row, response: "修订作答" })) }
+    });
+    assert.equal(reused.status, 409, "a different answer must never receive the previous receipt");
     const correction = await request(base, "POST", `/v1/assignments/${assignment.body.id}/submissions`, {
       authorization: `Bearer ${joinedAgain.body.accessToken}`,
       body: { clientEntityId: "qa-assignment-correction", answers: [

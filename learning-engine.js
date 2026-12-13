@@ -3,11 +3,11 @@
 
   const STORAGE_KEY = "physics-learning-loop-v1";
   const VERSION_SOURCE = globalThis.PHYSICS_STUDIO_VERSION || Object.freeze({
-    appVersion: "4.3.1",
+    appVersion: "4.3.2",
     stateVersion: 10,
     reportFormatVersion: 4
   });
-  const APP_VERSION = String(VERSION_SOURCE.appVersion || "4.3.1");
+  const APP_VERSION = String(VERSION_SOURCE.appVersion || "4.3.2");
   // v2.9 state migration keeps every v2.8 record and adds explicit placement
   // sessions plus stable portable student identities.
   const STATE_VERSION = Math.max(10, Number(VERSION_SOURCE.stateVersion) || 10);
@@ -1170,6 +1170,7 @@
     min: { dimension: "T", factor: 60 },
     h: { dimension: "T", factor: 3600 },
     "m/s": { dimension: "speed", factor: 1 },
+    "cm/s": { dimension: "speed", factor: 0.01 },
     "m/s²": { dimension: "acceleration", factor: 1 },
     "m²": { dimension: "area", factor: 1 },
     "cm²": { dimension: "area", factor: 0.0001 },
@@ -2281,6 +2282,7 @@
 
   function gradeFinalAnswer(question, response) {
     const unsupported = question.autoScorable === false
+      || window.PHYSICS_ANSWER_SCHEMA?.needsExplanation?.(question)
       || (Boolean(question.answerSchema)
         && !window.PHYSICS_ANSWER_SCHEMA?.validSchema?.(question.answerSchema));
     const structuredResponse = !unsupported && question.answerSchema
@@ -2345,6 +2347,7 @@
       const value = typeof actual.value === "number" ? actual.value : /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[-+]?\d+)?$/.test(normalizeScientificText(actual.value).trim()) ? Number(normalizeScientificText(actual.value).trim()) : NaN;
       if (!Number.isFinite(value)) return pending("数值不是可确认的有限数值", "missing-value");
       if (!actual.unit && part.unitRequired !== false) return pending("未填写要求的单位", "missing-unit");
+      if (!part.directionRequired && actual.direction) return pending("未能核对附加方向", "direction");
       const unit = actual.unit || expected.unit;
       if (!unitDefinitions[unit]) { issues.push({ type: "unknown-unit", location: part.id, reason: `未支持的单位：${unit}`, next: "确认单位拼写及物理量。" }); continue; }
       const expectedValue = comparableValue(expected);
@@ -3113,7 +3116,7 @@
     if (isPendingManualReview(attempt)) return 1;
     const status = String(attempt?.grading?.status || "");
     if (status === "correct") {
-      return Number(attempt.hintLevel || 0) <= MASTERY_RULES.independentHintMaximum ? 2 : 1;
+      return !attempt.solutionViewed && Number(attempt.hintLevel || 0) <= MASTERY_RULES.independentHintMaximum ? 2 : 1;
     }
     if (status === "partial" || status === "review-required") return 1;
     if (status === "incorrect" || status === "wrong") return 0;
@@ -3947,7 +3950,8 @@
     const correct = evidenceSummary.correctCount;
     const independent = attempts.filter((attempt) => {
       return isValidAccuracyEvidence(attempt)
-        && attempt.grading?.status === "correct" && Number(attempt.hintLevel) <= 1;
+        && attempt.grading?.status === "correct" && !attempt.solutionViewed
+        && Number(attempt.hintLevel) <= MASTERY_RULES.independentHintMaximum;
     }).length;
     const durationSeconds = attempts.reduce((sum, attempt) => sum + (Number(attempt.durationSeconds) || 0), 0);
     const hintTotal = attempts.reduce((sum, attempt) => sum + (Number(attempt.hintLevel) || 0), 0);
@@ -6383,6 +6387,24 @@
     return normalized;
   }
 
+  // Preserve existing wire-safe IDs. Reserve a namespace for a reversible
+  // UTF-16 encoding so Chinese topic keys cannot collapse to strings of "-".
+  function syncKnowledgePointId(value) {
+    const key = String(value || "topic-unknown");
+    if (/^[A-Za-z0-9][A-Za-z0-9._:-]{0,159}$/.test(key) && !key.startsWith("kp.u.")) return key;
+    let encoded = "kp.u.";
+    for (let i = 0; i < key.length; i++) encoded += key.charCodeAt(i).toString(16).padStart(4, "0");
+    if (encoded.length <= 160) return encoded;
+    return encoded.slice(0, 139) + "." + shortHash(key) + shortHash([...key].reverse().join(""));
+  }
+
+  function syncPage(rows, options) {
+    const size = Math.max(1, Math.min(100, Math.trunc(Number(options.limit)) || 100));
+    const start = Number.isSafeInteger(options.offset) && options.offset >= 0
+      ? options.offset : Math.max(0, rows.length - size);
+    return rows.slice(start, start + size);
+  }
+
   function syncQuestionType(value) {
     const normalized = String(value || "");
     if (/选择/.test(normalized)) return "choice";
@@ -6437,9 +6459,7 @@
     const profile = assertCloudSyncAllowed(state, profileId);
     const questionMap = new Map((Array.isArray(questions) ? questions : []).map((question) => [question.id, question]));
     const profileClientEntityId = syncClientEntityId(profile.portableProfileId, "profile-local");
-    const attempts = state.attempts
-      .filter((attempt) => attempt.profileId === profile.id)
-      .slice(-(Math.max(1, Math.min(100, Number(options.limit) || 100))))
+    const attempts = syncPage(state.attempts.filter(attempt => attempt.profileId === profile.id), options)
       .map((attempt) => {
         const question = questionMap.get(attempt.questionId) || {};
         const gradingStatus = attempt.grading?.status === "correct"
@@ -6460,7 +6480,9 @@
           profileClientEntityId,
           questionId: syncClientEntityId(attempt.questionId, "question-local"),
           sessionClientId: syncClientEntityId(attempt.sessionClientId || `session-${attempt.id}`, "session-local"),
-          knowledgePointIds: [syncClientEntityId(attempt.topicKey || topicKeyForLabel(attempt.topic), "topic-unknown")],
+          knowledgePointIds: [syncKnowledgePointId(attempt.knowledgePointId || attempt.topicKey || topicKeyForLabel(attempt.topic))],
+          ...(options.lan && Number.isSafeInteger(attempt.reviewRevision) && attempt.reviewRevision > 0
+            ? { reviewRevision: attempt.reviewRevision } : {}),
           questionType: syncQuestionType(attempt.questionType || question.questionType),
           modelFamilyId: attempt.modelFamilyId ? syncClientEntityId(attempt.modelFamilyId) : null,
           variantRole: ["near", "reverse", "context", "far", "counter", "review"].includes(attempt.transferType) ? attempt.transferType : "core",
@@ -6501,10 +6523,10 @@
   function buildExamSyncPayload(state, profileId = state.activeProfileId, options = {}) {
     const profile = assertCloudSyncAllowed(state, profileId);
     const profileClientEntityId = syncClientEntityId(profile.portableProfileId, "profile-local");
-    const records = state.examRecords
-      .filter((record) => record.profileId === profile.id)
-      .filter((record) => Number.isFinite(Number(record.score)) && Number(record.totalScore) > 0 && Number(record.score) <= Number(record.totalScore))
-      .slice(-(Math.max(1, Math.min(100, Number(options.limit) || 100))))
+    const records = syncPage(state.examRecords
+      .filter(record => record.profileId === profile.id && record.score != null && record.score !== ""
+        && Number.isFinite(Number(record.score)) && Number(record.score) >= 0 && Number(record.totalScore) > 0
+        && Number(record.score) <= Number(record.totalScore)), options)
       .map((record) => ({
         clientEntityId: syncClientEntityId(record.sourceRecordId || record.id),
         profileClientEntityId,
